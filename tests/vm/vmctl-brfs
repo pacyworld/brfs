@@ -4,7 +4,7 @@
 #
 # Three nodes: brfs-a (10.66.0.11, tap1, nmdm11), brfs-b (10.66.0.12,
 # tap2, nmdm12), brfs-c (10.66.0.13, tap3, nmdm13).
-# Disks: zvols vault/VMs/brfs-{a,b,c} (8G sparse)
+# Disks: zvols Storage/VMs/brfs-{a,b,c} (8G sparse)
 # Net:   NAT via host bridge0 + pf <cni-nat> table (10.66.0.0/24)
 # Boot:  UEFI (BHYVE_UEFI.fd) — bhyveload/userboot hangs with this image
 # Console: serial on nmdm pair, logged to /var/log/<vm>-console.log
@@ -20,9 +20,9 @@ die() { echo "vmctl-brfs: $*" >&2; exit 1; }
 
 node_setup() {
 	case "$1" in
-	a) VM=brfs-a; DISK=/dev/zvol/vault/VMs/brfs-a; TAP=tap1; NMDM=11; IP=10.66.0.11 ;;
-	b) VM=brfs-b; DISK=/dev/zvol/vault/VMs/brfs-b; TAP=tap2; NMDM=12; IP=10.66.0.12 ;;
-	c) VM=brfs-c; DISK=/dev/zvol/vault/VMs/brfs-c; TAP=tap3; NMDM=13; IP=10.66.0.13 ;;
+	a) VM=brfs-a; DISK=/dev/zvol/Storage/VMs/brfs-a; TAP=tap1; NMDM=11; IP=10.66.0.11 ;;
+	b) VM=brfs-b; DISK=/dev/zvol/Storage/VMs/brfs-b; TAP=tap2; NMDM=12; IP=10.66.0.12 ;;
+	c) VM=brfs-c; DISK=/dev/zvol/Storage/VMs/brfs-c; TAP=tap3; NMDM=13; IP=10.66.0.13 ;;
 	*) die "unknown node: $1 (use a, b, c, or all)" ;;
 	esac
 	GUEST_CON=/dev/nmdm${NMDM}A
@@ -68,7 +68,9 @@ do_stop() {
 		echo "vmctl-brfs: ${VM} not running"
 	else
 		echo "vmctl-brfs: requesting ${VM} shutdown (30s grace)"
-		ssh -n -o BatchMode=yes -o ConnectTimeout=5 admin@${IP} \
+		# Bounded: a guest with suspended pools accepts the command but
+		# never closes the session.
+		timeout -k 5 15 ssh -n -o BatchMode=yes -o ConnectTimeout=5 admin@${IP} \
 			'doas shutdown -p now' 2>/dev/null || true
 		i=0
 		while vm_running && [ $i -lt 30 ]; do
