@@ -12,7 +12,7 @@ c) HOST=brfs-c; IP=10.66.0.13 ;;
 *) echo "usage: $0 {a|b|c}" >&2; exit 1 ;;
 esac
 
-ZVOL=/dev/zvol/vault/VMs/${HOST}
+ZVOL=/dev/zvol/Storage/VMs/${HOST}
 ROOTPART=${ZVOL}p4
 MNT=/tmp/mnt-${HOST}
 
