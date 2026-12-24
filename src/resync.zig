@@ -13,12 +13,12 @@
 //!
 //! 2. RESYNC pull (layer 4): the requester advertises its contiguous
 //!    applied journal watermark for the sender (RESYNC_REQ.journal_wm);
-//!    the sender streams a journal diff from it (0 = legacy full pull,
+//!    the sender streams a journal diff from it (0 = full pull,
 //!    all records; entryAction's version compare makes it idempotent).
-//!    Drives both the initial-seed join (gap #8: non-primary with an
-//!    empty set pulls BEFORE announcing anything local) and offline-node
-//!    catch-up (T6).  Stream receivers echo their settled watermarks back
-//!    (WM_ECHO), feeding the tombstone-GC ack horizon (D35).
+//!    Drives both the first join (gap #8: a blank node pulls BEFORE
+//!    announcing anything local) and offline-node catch-up (T6).  Stream
+//!    receivers echo their settled watermarks back (WM_ECHO), feeding the
+//!    tombstone-GC ack horizon (D35).
 
 const std = @import("std");
 const posix = std.posix;
@@ -141,8 +141,8 @@ pub fn scan(
             else
                 stats.announced_new += 1;
         } else {
-            // Never seen: local creation while we were down (or first-ever
-            // scan of a primary's seeded tree).
+            // Never seen: local creation while we were down (or the first
+            // scan of a seeded tree).
             try j.add(.{ .path = rel, .op = .create, .is_dir = is_dir, .seq = cs.ring_seq }, now_ms);
             stats.announced_new += 1;
         }
@@ -162,49 +162,6 @@ pub fn scan(
     }
 
     return stats;
-}
-
-/// D35 ack horizon: the latest journal watermark one member claimed to
-/// have applied from OUR journal (via RESYNC_REQ.journal_wm / WM_ECHO).
-pub const ClaimSlot = struct {
-    used: bool = false,
-    node_hash: u64 = 0,
-    wm: u64 = 0,
-};
-
-/// Record a member's claim.  LATEST claim wins — never take the max:
-/// a regressed claim means the member's durable state was rebuilt
-/// (journal reset -> full pull), and honoring the regression holds the
-/// horizon back until their full pull re-covers everything.  Returns
-/// false when the table is full (that member stays TTL-only).
-pub fn noteClaim(slots: []ClaimSlot, node_id: []const u8, wm: u64) bool {
-    const h = contentset.nodeOrigin(node_id);
-    var free_slot: ?*ClaimSlot = null;
-    for (slots) |*s| {
-        if (s.used and s.node_hash == h) {
-            s.wm = wm;
-            return true;
-        }
-        if (!s.used and free_slot == null) free_slot = s;
-    }
-    const s = free_slot orelse return false;
-    s.* = .{ .used = true, .node_hash = h, .wm = wm };
-    return true;
-}
-
-/// Horizon predicate: every claiming member's watermark must cover jseq,
-/// and at least `required` members must have claimed (the configured
-/// peer count).  jseq == 0 = provenance unknown (pre-D35 record or a
-/// failed best-effort journal append) -> never covered, TTL-only.
-pub fn claimsCover(slots: []const ClaimSlot, required: u64, jseq: u64) bool {
-    if (jseq == 0) return false;
-    var held: u64 = 0;
-    for (slots) |*s| {
-        if (!s.used) continue;
-        held += 1;
-        if (s.wm < jseq) return false;
-    }
-    return held >= required;
 }
 
 /// Receiver-side decision for one RESYNC_ENTRY.
@@ -278,43 +235,6 @@ fn drainJournal(j: *journal.Journal) []journal.Work {
     return out.toOwnedSlice(t.allocator) catch unreachable;
 }
 
-test "claim table: note/cover/horizon (D35 ack horizon)" {
-    var slots = [_]ClaimSlot{.{}} ** 3;
-
-    // Nobody claimed: nothing is covered, jseq 0 is never covered.
-    try t.expect(!claimsCover(&slots, 2, 5));
-    try t.expect(!claimsCover(&slots, 0, 0));
-
-    // One member below the horizon.
-    try t.expect(noteClaim(&slots, "node-b", 10));
-    try t.expect(!claimsCover(&slots, 2, 5)); // quorum not met
-
-    // Second member joins the claim set; both cover 10.
-    try t.expect(noteClaim(&slots, "node-c", 20));
-    try t.expect(claimsCover(&slots, 2, 10));
-    try t.expect(claimsCover(&slots, 2, 5)); // below both
-    try t.expect(!claimsCover(&slots, 2, 11)); // above node-b's claim
-
-    // Third member claims low: blocks coverage of anything past 1.
-    try t.expect(noteClaim(&slots, "node-d", 1));
-    try t.expect(!claimsCover(&slots, 2, 5));
-
-    // Its claim rises to the horizon: coverage of the shared low point
-    // unlocks; anything past the LOWEST claim stays blocked.
-    try t.expect(noteClaim(&slots, "node-d", 30));
-    try t.expect(claimsCover(&slots, 2, 10));
-    try t.expect(!claimsCover(&slots, 2, 11)); // node-b trails at 10
-
-    // Full table rejects a NEW member (bounded slots > configured peers).
-    try t.expect(!noteClaim(&slots, "node-e", 999));
-
-    // LATEST claim wins, never the max: a regressed claim (rebuilt
-    // journal on the member) is honored and trims coverage back.
-    try t.expect(noteClaim(&slots, "node-d", 3));
-    try t.expect(claimsCover(&slots, 2, 3));
-    try t.expect(!claimsCover(&slots, 2, 4));
-}
-
 test "first scan announces the seeded tree" {
     const alloc = t.allocator;
     var rig = try Rig.make(alloc);
@@ -322,7 +242,7 @@ test "first scan announces the seeded tree" {
     try rig.write(alloc, "a.txt", "aaa");
     try rig.write(alloc, "sub/b.txt", "bbb");
 
-    var cs = try contentset.ContentSet.open(alloc, rig.state, "test");
+    var cs = try contentset.ContentSet.open(alloc, rig.state);
     defer cs.close();
     var j = journal.Journal.init(alloc, 10);
     defer j.deinit();
@@ -358,7 +278,7 @@ test "scan skips in-flight fetch paths (no phantom re-origin)" {
     try rig.write(alloc, "landed.txt", "aaa");
     try rig.write(alloc, "midflight.txt", "bbb");
 
-    var cs = try contentset.ContentSet.open(alloc, rig.state, "test");
+    var cs = try contentset.ContentSet.open(alloc, rig.state);
     defer cs.close();
     var j = journal.Journal.init(alloc, 10);
     defer j.deinit();
@@ -416,7 +336,7 @@ test "clean restart scan announces nothing" {
     try rig.write(alloc, "a.txt", "aaa");
 
     {
-        var cs = try contentset.ContentSet.open(alloc, rig.state, "test");
+        var cs = try contentset.ContentSet.open(alloc, rig.state);
         var j = journal.Journal.init(alloc, 10);
         defer j.deinit();
         _ = try scan(alloc, rig.root, &cs, &j, 0, null);
@@ -427,7 +347,7 @@ test "clean restart scan announces nothing" {
         const sha = try installer.hashFile(abs);
         try cs.upsert("a.txt", .{
             .id = .{ .fsid = 0, .fileid = @intCast(st.ino), .gen = @intCast(st.gen) },
-            .ver = .{ .origin = contentset.nodeOrigin("test"), .seq = 1 },
+            .ver = .{ .origin = cs.local_origin, .seq = 1 },
             .size = @intCast(@max(st.size, 0)),
             .mtime_sec = @intCast(st.mtim.sec),
             .mtime_nsec = @intCast(@max(st.mtim.nsec, 0)),
@@ -442,7 +362,7 @@ test "clean restart scan announces nothing" {
         cs.close();
     }
     {
-        var cs = try contentset.ContentSet.open(alloc, rig.state, "test");
+        var cs = try contentset.ContentSet.open(alloc, rig.state);
         defer cs.close();
         var j = journal.Journal.init(alloc, 10);
         defer j.deinit();
@@ -463,7 +383,7 @@ test "offline modify, create, and delete are caught" {
     try rig.write(alloc, "del.txt", "gone soon");
 
     {
-        var cs = try contentset.ContentSet.open(alloc, rig.state, "test");
+        var cs = try contentset.ContentSet.open(alloc, rig.state);
         defer cs.close();
         var j = journal.Journal.init(alloc, 10);
         defer j.deinit();
@@ -475,7 +395,7 @@ test "offline modify, create, and delete are caught" {
             const st = try installer.statPath(abs);
             const sha = try installer.hashFile(abs);
             try cs.upsert(rel, .{
-                .ver = .{ .origin = contentset.nodeOrigin("test"), .seq = seq },
+                .ver = .{ .origin = cs.local_origin, .seq = seq },
                 .size = @intCast(@max(st.size, 0)),
                 .mtime_sec = @intCast(st.mtim.sec),
                 .mtime_nsec = @intCast(@max(st.mtim.nsec, 0)),
@@ -496,7 +416,7 @@ test "offline modify, create, and delete are caught" {
     try rig.remove(alloc, "del.txt");
     try rig.write(alloc, "new.txt", "brand new");
 
-    var cs = try contentset.ContentSet.open(alloc, rig.state, "test");
+    var cs = try contentset.ContentSet.open(alloc, rig.state);
     defer cs.close();
     var j = journal.Journal.init(alloc, 10);
     defer j.deinit();
@@ -532,7 +452,7 @@ test "file resurrecting over a tombstone gets a fresh local version" {
     var rig = try Rig.make(alloc);
     defer rig.destroy(alloc);
 
-    var cs = try contentset.ContentSet.open(alloc, rig.state, "test");
+    var cs = try contentset.ContentSet.open(alloc, rig.state);
     defer cs.close();
     // Pre-seed a tombstone for a path that exists on disk.
     var rec = contentset.Record{ .state = .deleted, .ver = .{ .origin = 42, .seq = 7 } };
@@ -565,7 +485,7 @@ test "entryAction matrix" {
     const dir = try tmp.dir.realpathAlloc(alloc, ".");
     defer alloc.free(dir);
 
-    var cs = try contentset.ContentSet.open(alloc, dir, "test");
+    var cs = try contentset.ContentSet.open(alloc, dir);
     defer cs.close();
     const sha = [_]u8{9} ** 32;
     try cs.upsert("same", .{ .ver = .{ .origin = 1, .seq = 2 }, .sha256 = sha });
@@ -611,7 +531,7 @@ test "gap #9 (LOCKED): delete-vs-modify — winning modify resurrects, winning d
     const dir = try tmp.dir.realpathAlloc(alloc, ".");
     defer alloc.free(dir);
 
-    var cs = try contentset.ContentSet.open(alloc, dir, "test");
+    var cs = try contentset.ContentSet.open(alloc, dir);
     defer cs.close();
     const sha = [_]u8{9} ** 32;
 

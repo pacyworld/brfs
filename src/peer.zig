@@ -2,12 +2,20 @@
 //!
 //! Deliberately kqueue-agnostic: the daemon core owns the event loop and
 //! calls readReady/writeReady when the fd fires.  This object owns the
-//! frame buffers, the HELLO handshake state, and reconnect backoff.
+//! frame buffers, the handshake state, and reconnect backoff.
+//!
+//! The transport is fixed when brfsd is built: mutual TLS, or with
+//! -Dplaintext=true unencrypted TCP for a lab.  A normal build has no code
+//! that sends or accepts unencrypted peer traffic.
+//!
+//! Until HELLO has been checked the peer is limited: it must finish within
+//! auth_timeout_ms, may send only small frames, and `member` stays null until
+//! its certificate has been verified.
 //!
 //! Mesh dedup: full mesh with both sides dialing yields two connections
-//! per pair.  Deterministic rule: the node with the lexicographically
-//! larger node_id keeps its OUTBOUND connection and drops the inbound
-//! duplicate; both sides compute the same outcome.
+//! per pair.  Deterministic rule: the node with the larger node ID keeps its
+//! OUTBOUND connection and drops the inbound duplicate; both sides compute
+//! the same outcome.
 //!
 //! Backpressure: a peer that stops reading fills wbuf; past wbuf_cap the
 //! connection is dropped (stale peer) — catch-up after reconnect comes
@@ -19,12 +27,20 @@ const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const contentset = @import("contentset.zig");
 const tls = @import("tls.zig");
+const members = @import("members.zig");
+const offload = @import("offload.zig");
+const plaintext = @import("build_options").plaintext;
 
 pub const wbuf_cap: usize = 64 * 1024 * 1024;
 pub const rbuf_cap: usize = protocol.max_frame + 4 + 4096;
+const read_chunk: usize = 64 * 1024;
 
 pub const backoff_initial_ms: i64 = 1_000;
 pub const backoff_max_ms: i64 = 30_000;
+
+/// Time allowed for a TCP connect, and again from there until ready.
+pub const connect_timeout_ms: i64 = 10_000;
+pub const auth_timeout_ms: i64 = 10_000;
 
 /// TLS write bounce-buffer size (writeReady).  64KB matches the read-side
 /// drain buffer; large enough to keep syscall count low on 1MiB frames.
@@ -33,7 +49,7 @@ pub const tls_scratch_size: usize = 64 * 1024;
 pub const State = enum {
     connecting, // outbound, non-blocking connect in flight
     tls_handshake, // TCP connected; TLS handshake in progress
-    handshake, // TLS done (or no TLS); HELLO sent, peer HELLO pending
+    handshake, // certificate verified; HELLO sent, peer HELLO pending
     ready,
     closed,
 };
@@ -55,13 +71,18 @@ pub const Peer = struct {
     fd: posix.fd_t = -1,
     state: State = .closed,
     outbound: bool = false,
-    node_id: ?[]u8 = null, // learned from HELLO (owned)
-    /// Outbound only: the node_id this address belongs to, remembered
-    /// across disconnects.  The daemon suppresses re-dials while a ready
-    /// conn to that node exists (mesh dedup is per-PAIR, not per-conn:
-    /// without this the dropped redundant conn redials forever).
-    known_id: ?[]u8 = null,
-    addr: ?std.net.Address = null, // dial target for outbound peers
+    /// Outbound: the member this connection dials.
+    target: ?*members.Member = null,
+    /// The member at the other end, once proven (plaintext builds: claimed).
+    member: ?*members.Member = null,
+    /// The other end's node ID; 0 until its HELLO was accepted.
+    node_id: u64 = 0,
+    /// When a connection that is not ready yet is given up.
+    deadline_ms: i64 = 0,
+    /// Outbound: addresses of the target, tried in order.
+    addrs: offload.Addrs = .{},
+    addr_next: usize = 0,
+    resolving: bool = false,
     rbuf: std.ArrayList(u8) = .empty,
     wbuf: std.ArrayList(u8) = .empty,
     violations: u32 = 0, // path-validation strikes; demote threshold
@@ -79,11 +100,16 @@ pub const Peer = struct {
     /// False until the first RESYNC serve of any kind (rs_served == 0 is
     /// a real serve-through value when the journal was empty at join).
     rs_served_valid: bool = false,
-    /// TLS connection state (null when TLS not configured or not yet started).
-    tls_conn: ?tls.TlsConn = null,
-    /// Stable bounce buffer for TLS writes (see writeReady).  Empty until
+    /// A RESYNC_REQ that arrived before this node joined the mesh; answered
+    /// once it has.
+    rs_deferred: ?u64 = null,
+    /// Null until startTls, and always in plaintext builds.
+    tls_conn: ?*tls.TlsConn = null,
+    /// Stable bounce buffer for TLS writes (see writeTls).  Empty until
     /// first use; allocated once, never reallocated.
     tls_scratch: []u8 = &.{},
+    /// Length of the TLS write that must be retried unchanged; 0 = none.
+    tls_retry_len: usize = 0,
     /// Rate-limit bucket (egress credits on this conn; the daemon owns the
     /// limit and refills on the timer pass; writeReady spends).  Capacity
     /// is one second of rate, so steady shaping still allows bursts.
@@ -101,9 +127,6 @@ pub const Peer = struct {
         var mit = self.moves.iterator();
         while (mit.next()) |e| self.alloc.free(e.value_ptr.path);
         self.moves.deinit();
-        if (self.node_id) |n| self.alloc.free(n);
-        if (self.known_id) |n| self.alloc.free(n);
-        if (self.tls_conn) |*tc| tc.deinit();
         if (self.tls_scratch.len > 0) self.alloc.free(self.tls_scratch);
     }
 
@@ -144,11 +167,11 @@ pub const Peer = struct {
     }
 
     pub fn closeFd(self: *Peer) void {
-        if (self.tls_conn) |*tc| {
-            tc.shutdown();
-            tc.deinit();
+        if (self.tls_conn) |tc| {
+            tc.destroy(self.alloc);
             self.tls_conn = null;
         }
+        self.tls_retry_len = 0;
         if (self.fd >= 0) {
             posix.close(self.fd);
             self.fd = -1;
@@ -165,19 +188,49 @@ pub const Peer = struct {
         var mit = self.moves.iterator();
         while (mit.next()) |e| self.alloc.free(e.value_ptr.path);
         self.moves.clearRetainingCapacity();
-        if (self.node_id) |n| {
-            self.alloc.free(n);
-            self.node_id = null;
-        }
+        self.node_id = 0;
+        self.member = null;
+        self.violations = 0;
+        self.rs_jseq = 0;
+        self.rs_served = 0;
+        self.rs_served_valid = false;
+        self.rs_deferred = null;
+        self.rl_last_refill_ms = 0;
         if (self.outbound) {
+            self.addrs = .{};
+            self.addr_next = 0;
             self.next_retry_ms = now_ms + self.backoff_ms;
             self.backoff_ms = @min(self.backoff_ms * 2, backoff_max_ms);
         }
     }
 
-    /// Begin a non-blocking outbound dial.  Returns the fd to register
-    /// (EVFILT_WRITE for connect completion, EVFILT_READ|EV_CLEAR).
-    pub fn dial(self: *Peer, addr: std.net.Address) !posix.fd_t {
+    /// The TCP connect failed: go on to the target's next address, or back
+    /// off when there is none.
+    pub fn connectFailed(self: *Peer, now_ms: i64) void {
+        if (self.addr_next == self.addrs.len) return self.disconnected(now_ms);
+        self.closeFd();
+        self.next_retry_ms = now_ms;
+    }
+
+    /// True while this connection could still involve `m`.
+    pub fn refersTo(self: *const Peer, m: *const members.Member) bool {
+        if (self.target == m or self.member == m) return true;
+        const tc = self.tls_conn orelse return false;
+        return tc.member == m;
+    }
+
+    /// The best name for the log: proven, or merely dialed.
+    pub fn name(self: *const Peer) []const u8 {
+        const m = self.member orelse self.target orelse return "?";
+        return m.name;
+    }
+
+    /// Begin a non-blocking dial of the next address.  Returns the fd to
+    /// register (EVFILT_WRITE for connect completion).
+    pub fn dial(self: *Peer, now_ms: i64) !posix.fd_t {
+        std.debug.assert(self.addr_next < self.addrs.len);
+        const addr = self.addrs.items[self.addr_next];
+        self.addr_next += 1;
         const fd = try posix.socket(addr.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
         errdefer posix.close(fd);
         // std.c.connect directly: std.posix.connect's error mapping prints
@@ -189,59 +242,50 @@ pub const Peer = struct {
                 return error.ConnectFailed; // retried via backoff
         }
         self.fd = fd;
-        self.addr = addr;
         self.outbound = true;
         self.state = .connecting;
+        self.deadline_ms = now_ms + connect_timeout_ms;
         return fd;
     }
 
     /// Adopt an accepted inbound connection.
-    pub fn adopt(self: *Peer, fd: posix.fd_t) void {
+    pub fn adopt(self: *Peer, fd: posix.fd_t, now_ms: i64) void {
         self.fd = fd;
         self.outbound = false;
         self.state = .handshake;
+        self.deadline_ms = now_ms + auth_timeout_ms;
     }
 
-    /// Start TLS on an already-connected socket.  Transitions to
-    /// .tls_handshake state.  The daemon calls tlsHandshake() when the
-    /// socket becomes readable/writable.
-    pub fn startTls(self: *Peer, ctx: tls.TlsContext) !void {
-        self.tls_conn = if (self.outbound)
-            try tls.TlsConn.initClient(ctx, self.fd)
-        else
-            try tls.TlsConn.initServer(ctx, self.fd);
+    /// Start TLS on a connected socket.  The daemon calls tlsHandshake()
+    /// whenever the socket becomes readable or writable.
+    pub fn startTls(self: *Peer, ctx: tls.TlsContext, table: *const members.Table) !void {
+        std.debug.assert(!self.outbound or self.target != null);
+        self.tls_conn = try tls.TlsConn.create(self.alloc, ctx, self.fd, table, self.target);
         self.state = .tls_handshake;
     }
 
-    /// Continue the TLS handshake.  Returns the result so the daemon can
-    /// re-arm the appropriate kqueue filter.  On .complete, transitions
-    /// to .handshake (ready for HELLO exchange).
+    /// Continue the TLS handshake.  On .complete the other end is a verified
+    /// member and HELLO may be sent.
     pub fn tlsHandshake(self: *Peer) !tls.HandshakeResult {
-        var tc = &(self.tls_conn orelse return error.NoTlsConn);
-        const result = tc.doHandshake() catch |err| switch (err) {
-            tls.TlsError.HandshakeFailed => return error.TlsHandshakeFailed,
-            else => return error.TlsHandshakeFailed,
-        };
+        const tc = self.tls_conn orelse return error.NoTlsConn;
+        const result = try tc.doHandshake();
         if (result == .complete) {
+            self.member = tc.member;
             self.state = .handshake;
-            self.backoff_ms = backoff_initial_ms;
         }
         return result;
     }
 
-    /// EVFILT_WRITE fired on a connecting socket: check SO_ERROR.
-    /// Returns true when the connect completed.  The daemon will then
-    /// call startTls() if TLS is configured, else proceed to HELLO.
-    pub fn connectResult(self: *Peer) !bool {
+    /// EVFILT_WRITE fired on a connecting socket: check SO_ERROR.  On
+    /// success the daemon starts TLS (plaintext builds: sends HELLO).
+    pub fn connectResult(self: *Peer, now_ms: i64) !void {
         var err: c_int = 0;
         var len: posix.socklen_t = @sizeOf(c_int);
         if (std.c.getsockopt(self.fd, posix.SOL.SOCKET, posix.SO.ERROR, &err, &len) != 0)
             return error.SocketError;
         if (err != 0) return error.ConnectFailed;
-        // State transition decided by the daemon (TLS vs no-TLS).
         self.state = .handshake;
-        self.backoff_ms = backoff_initial_ms;
-        return true;
+        self.deadline_ms = now_ms + auth_timeout_ms;
     }
 
     /// Queue a frame for sending.  error.PeerSaturated = drop the conn.
@@ -252,6 +296,8 @@ pub const Peer = struct {
     }
 
     pub fn sendRaw(self: *Peer, frame: []const u8) !void {
+        // Bytes queued on a closed connection would open the next one.
+        if (self.state == .closed) return error.PeerGone;
         if (self.wbuf.items.len + frame.len > wbuf_cap)
             return error.PeerSaturated;
         try self.wbuf.appendSlice(self.alloc, frame);
@@ -291,20 +337,9 @@ pub const Peer = struct {
     }
 
     /// Drain the outbound buffer (called on EVFILT_WRITE).
-    /// When TLS is active, uses SSL_write (KTLS makes this a kernel op).
     /// rl_limit caps egress in bytes/sec (0 = unlimited): writes clip at
     /// the remaining credits and the conn parks (wbuf kept) until the
     /// daemon's refill pass re-drives it.
-    ///
-    /// TLS writes go through a per-peer scratch buffer that is allocated
-    /// once and never moves: after a WANT_WRITE mid-burst, OpenSSL's KTLS
-    /// path retains the caller's buffer pointer internally, so a retry
-    /// after a wbuf realloc (append -> grow -> huge munmap) made the
-    /// kernel read unmapped pages — write failed with EFAULT, conn dropped
-    /// (rig-proven 2026-08-29, only under link delay/backpressure; LAN
-    /// never backpressured so the retained pointer never went stale).
-    /// Retrying with an IDENTICAL pointer+len is the strict pre-3.2
-    /// SSL_write contract and satisfies KTLS unconditionally.
     pub fn writeReady(self: *Peer, rl_limit: u64) !void {
         while (self.wbuf.items.len > 0) {
             // Egress credits: clip this pass at the bucket.  Zero tokens
@@ -316,74 +351,83 @@ pub const Peer = struct {
                 if (self.rl_tokens == 0) return;
                 budget = @intCast(@min(self.rl_tokens, budget));
             }
-            if (self.tls_conn) |*tc| {
-                if (self.tls_scratch.len == 0)
-                    self.tls_scratch = try self.alloc.alloc(u8, tls_scratch_size);
-                // D27: the scratch buffer never moves; only the length
-                // shrinks under a credit clip.
-                const n_req = @min(budget, self.tls_scratch.len);
-                @memcpy(self.tls_scratch[0..n_req], self.wbuf.items[0..n_req]);
-                const result = tc.write(self.tls_scratch[0..n_req]) catch
-                    return error.PeerGone;
-                switch (result) {
-                    .ok => |n| {
-                        if (n == 0) return error.PeerGone;
-                        if (rl_limit > 0) self.rl_tokens -= @intCast(n); // n <= budget <= tokens
-                        self.wbuf.replaceRange(self.alloc, 0, n, &.{}) catch |err| switch (err) {
-                            error.OutOfMemory => return err,
-                        };
-                    },
-                    .want_read, .want_write => return,
-                }
-            } else {
-                const n = posix.write(self.fd, self.wbuf.items[0..budget]) catch |err| switch (err) {
-                    error.WouldBlock => return,
-                    else => return err,
-                };
-                if (n == 0) return error.PeerGone;
-                if (rl_limit > 0) self.rl_tokens -= @intCast(n);
-                self.wbuf.replaceRange(self.alloc, 0, n, &.{}) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                };
-            }
+            const n = (if (plaintext)
+                try self.writePlain(budget)
+            else
+                try self.writeTls(budget)) orelse return;
+            if (n == 0) return error.PeerGone;
+            // A retried TLS write may exceed the current budget.
+            if (rl_limit > 0) self.rl_tokens -|= n;
+            try self.wbuf.replaceRange(self.alloc, 0, n, &.{});
         }
     }
 
-    /// Pull available bytes into rbuf (called on EVFILT_READ with EV_CLEAR:
-    /// drain until WouldBlock).
-    /// When TLS is active, uses SSL_read (KTLS makes this a kernel op).
-    pub fn readReady(self: *Peer) !void {
-        var tmp: [65536]u8 = undefined;
-        while (true) {
-            if (self.tls_conn) |*tc| {
-                const result = tc.read(&tmp) catch |err| switch (err) {
-                    tls.TlsError.ConnectionClosed => return error.PeerGone,
-                    else => return error.PeerGone,
-                };
-                switch (result) {
-                    .ok => |n| {
-                        if (n == 0) return error.PeerGone;
-                        if (self.rbuf.items.len + n > rbuf_cap) return error.PeerSaturated;
-                        try self.rbuf.appendSlice(self.alloc, tmp[0..n]);
-                    },
-                    .want_read, .want_write => return,
-                }
-            } else {
-                const n = posix.read(self.fd, &tmp) catch |err| switch (err) {
-                    error.WouldBlock => return,
-                    else => return err,
-                };
-                if (n == 0) return error.PeerGone;
-                if (self.rbuf.items.len + n > rbuf_cap) return error.PeerSaturated;
-                try self.rbuf.appendSlice(self.alloc, tmp[0..n]);
-            }
+    /// null = the socket is full.
+    fn writePlain(self: *Peer, budget: usize) !?usize {
+        return posix.write(self.fd, self.wbuf.items[0..budget]) catch |err| switch (err) {
+            error.WouldBlock => return null,
+            else => return err,
+        };
+    }
+
+    /// null = the socket is full.  With kernel TLS, OpenSSL keeps the
+    /// caller's pointer after WANT_WRITE, and wbuf moves when it grows.  So
+    /// writes go through a buffer that never moves, and a retry repeats the
+    /// same bytes, pointer and length.
+    fn writeTls(self: *Peer, budget: usize) !?usize {
+        const tc = self.tls_conn orelse return error.NoTlsConn;
+        if (self.tls_scratch.len == 0)
+            self.tls_scratch = try self.alloc.alloc(u8, tls_scratch_size);
+        if (self.tls_retry_len == 0) {
+            self.tls_retry_len = @min(budget, self.tls_scratch.len);
+            @memcpy(self.tls_scratch[0..self.tls_retry_len], self.wbuf.items[0..self.tls_retry_len]);
         }
+        switch (try tc.write(self.tls_scratch[0..self.tls_retry_len])) {
+            .ok => |n| {
+                self.tls_retry_len = 0;
+                return n;
+            },
+            .want_read, .want_write => return null,
+        }
+    }
+
+    /// Move one chunk from the socket into rbuf; false when the socket is
+    /// empty.  With EV_CLEAR the caller must repeat this until false, and
+    /// handles the complete frames after each chunk so rbuf stays small.
+    pub fn readReady(self: *Peer) !bool {
+        var tmp: [read_chunk]u8 = undefined;
+        const n = (if (plaintext)
+            try self.readPlain(&tmp)
+        else
+            try self.readTls(&tmp)) orelse return false;
+        if (n == 0) return error.PeerGone;
+        if (self.rbuf.items.len + n > rbuf_cap) return error.PeerSaturated;
+        try self.rbuf.appendSlice(self.alloc, tmp[0..n]);
+        return true;
+    }
+
+    /// null = nothing left to read.
+    fn readPlain(self: *Peer, buf: []u8) !?usize {
+        return posix.read(self.fd, buf) catch |err| switch (err) {
+            error.WouldBlock => return null,
+            else => return err,
+        };
+    }
+
+    /// null = nothing left to read.
+    fn readTls(self: *Peer, buf: []u8) !?usize {
+        const tc = self.tls_conn orelse return error.NoTlsConn;
+        return switch (try tc.read(buf)) {
+            .ok => |n| n,
+            .want_read, .want_write => null,
+        };
     }
 
     /// Pop one complete frame (owned copy; caller frees).  null = need
     /// more bytes.  error on protocol garbage = drop the peer.
     pub fn popFrame(self: *Peer) !?[]u8 {
-        const total = protocol.frameReady(self.rbuf.items) catch |err| {
+        const limit = if (self.state == .ready) protocol.max_frame else protocol.max_frame_unready;
+        const total = protocol.frameReady(self.rbuf.items, limit) catch |err| {
             self.violations += 1;
             return err;
         };
@@ -393,33 +437,34 @@ pub const Peer = struct {
         return frame;
     }
 
-    /// Validate a received HELLO against our identity and PSK.
-    pub fn checkHello(self: *Peer, h: protocol.Hello, our_id: []const u8, our_psk: []const u8) !void {
-        if (h.proto != protocol.protocol_version) return error.BadProtocol;
-        if (h.node_id.len == 0 or h.node_id.len > 64) return error.BadNodeId;
-        if (std.mem.eql(u8, h.node_id, our_id)) return error.SelfPeer;
-        if (!timingSafeEql(h.psk, our_psk)) return error.BadPsk;
-        if (self.node_id) |n| self.alloc.free(n);
-        self.node_id = try self.alloc.dupe(u8, h.node_id);
-        if (self.outbound) {
-            if (self.known_id) |n| self.alloc.free(n);
-            self.known_id = try self.alloc.dupe(u8, h.node_id);
+    pub const HelloError = error{ RepeatedHello, BadNodeId, UnknownName, WrongName, OurOwnId, IdInUse };
+
+    /// Accept or refuse the peer's HELLO.  On success the peer is ready.
+    /// The name must be the member the certificate proved; a plaintext build
+    /// has no proof and takes a configured name at its word.
+    pub fn checkHello(self: *Peer, h: protocol.Hello, our_id: u64, table: *const members.Table) HelloError!void {
+        if (self.state != .handshake) return error.RepeatedHello;
+        if (h.node_id == 0) return error.BadNodeId;
+        const named = table.find(h.name) orelse return error.UnknownName;
+        const m = if (plaintext) named else self.member orelse return error.UnknownName;
+        if (named != m) return error.WrongName;
+        if (self.target) |want| {
+            if (want != m) return error.WrongName;
         }
+        // A node ID belongs to one copy of the state.  Seeing it twice means
+        // a state_dir was copied between nodes.
+        if (h.node_id == our_id) return error.OurOwnId;
+        if (table.findId(h.node_id)) |owner| {
+            if (owner != m) return error.IdInUse;
+        }
+        m.setId(h.node_id);
+        self.member = m;
+        self.node_id = h.node_id;
         self.state = .ready;
         self.violations = 0;
+        self.backoff_ms = backoff_initial_ms;
     }
 };
-
-/// Length-safe constant-time PSK comparison (hashes compared to avoid
-/// leaking length via early exit).
-fn timingSafeEql(a: []const u8, b: []const u8) bool {
-    if (a.len == 0 or b.len == 0) return false;
-    var ha: [32]u8 = undefined;
-    var hb: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(a, &ha, .{});
-    std.crypto.hash.sha2.Sha256.hash(b, &hb, .{});
-    return std.crypto.timing_safe.eql([32]u8, ha, hb);
-}
 
 /// Monotonic clock in milliseconds (all journal/backoff/debounce math).
 pub fn nowMs() i64 {
@@ -430,6 +475,8 @@ pub fn nowMs() i64 {
 // ---- tests ----
 
 const t = std.testing;
+const dane = @import("dane");
+const testpki = @import("testpki.zig");
 
 fn socketPair() ![2]posix.fd_t {
     var fds: [2]c_int = undefined;
@@ -438,92 +485,369 @@ fn socketPair() ![2]posix.fd_t {
     return .{ fds[0], fds[1] };
 }
 
-fn pump(a: *Peer, b: *Peer) !void {
-    // Non-blocking fds, small buffers: one ordered pass each way.
-    // Unlimited egress (rl_limit 0): rate limiting is tested separately.
-    try a.writeReady(0);
-    try b.writeReady(0);
-    try a.readReady();
-    try b.readReady();
+/// One connection seen from both ends: `a` (node-a) dialed `b` (node-b), and
+/// each end has verified the other.  Both know node-a, node-b and node-c.
+const Link = struct {
+    pki: testpki.Dir,
+    table: members.Table,
+    a: Peer,
+    b: Peer,
+
+    fn create() !*Link {
+        const alloc = t.allocator;
+        const self = try alloc.create(Link);
+        self.* = .{
+            .pki = try testpki.Dir.init(alloc),
+            .table = members.Table.init(alloc),
+            .a = Peer.init(alloc),
+            .b = Peer.init(alloc),
+        };
+        errdefer self.destroy();
+        for ([_][]const u8{ "node-a", "node-b", "node-c" }) |n|
+            (try self.table.add(n, 1)).tlsa = .none;
+        const fds = try socketPair();
+        self.a.adopt(fds[0], 0);
+        self.a.outbound = true;
+        self.a.target = self.table.find("node-b");
+        self.b.adopt(fds[1], 0);
+        if (plaintext) return self;
+
+        try self.pki.makeLeaf("a", .{ .san = "DNS:node-a" });
+        try self.pki.makeLeaf("b", .{ .san = "DNS:node-b" });
+        var ctx_a = try self.pki.context("a", "node-a", "ca");
+        defer ctx_a.deinit();
+        var ctx_b = try self.pki.context("b", "node-b", "ca");
+        defer ctx_b.deinit();
+        try self.a.startTls(ctx_a, &self.table);
+        try self.b.startTls(ctx_b, &self.table);
+        for (0..8) |_| {
+            if (self.a.state == .tls_handshake) _ = try self.a.tlsHandshake();
+            if (self.b.state == .tls_handshake) _ = try self.b.tlsHandshake();
+        }
+        try t.expect(self.a.state == .handshake and self.b.state == .handshake);
+        try t.expectEqual(self.table.find("node-b"), self.a.member);
+        try t.expectEqual(self.table.find("node-a"), self.b.member);
+        return self;
+    }
+
+    fn destroy(self: *Link) void {
+        self.a.deinit();
+        self.b.deinit();
+        self.table.deinit();
+        self.pki.deinit();
+        t.allocator.destroy(self);
+    }
+};
+
+fn helloFrom(name: []const u8, id: u64) protocol.Hello {
+    return .{ .proto = protocol.protocol_version, .node_id = id, .name = name };
+}
+
+fn expectFrame(p: *Peer) !protocol.Message {
+    const f = (try p.popFrame()) orelse return error.NoFrame;
+    defer t.allocator.free(f);
+    return protocol.decode(f[4..]);
 }
 
 test "loopback frame exchange via peer buffers" {
-    const fds = try socketPair();
-    var pa = Peer.init(t.allocator);
-    defer pa.deinit();
-    var pb = Peer.init(t.allocator);
-    defer pb.deinit();
-    pa.adopt(fds[0]);
-    pb.adopt(fds[1]);
-
-    try pa.send(.{ .fetch_req = .{ .ver = .{ .origin = 1, .seq = 2 }, .offset = 0, .len = 64, .path = "a/b.txt" } });
-    try pa.send(.{ .nack = .{ .ver = .{ .origin = 1, .seq = 3 }, .code = 9, .path = "c" } });
-    try pump(&pa, &pb);
-
-    const f1 = (try pb.popFrame()).?;
-    defer t.allocator.free(f1);
-    const m1 = try protocol.decode(f1[4..]);
-    try t.expectEqualStrings("a/b.txt", m1.fetch_req.path);
-
-    const f2 = (try pb.popFrame()).?;
-    defer t.allocator.free(f2);
-    const m2 = try protocol.decode(f2[4..]);
-    try t.expectEqual(@as(u16, 9), m2.nack.code);
-
-    try t.expectEqual(@as(?[]u8, null), try pb.popFrame());
+    const link = try Link.create();
+    defer link.destroy();
+    try link.a.send(.{ .wm_echo = .{ .journal_wm = 77 } });
+    try link.a.send(.{ .resync_req = .{ .journal_wm = 88 } });
+    try link.a.writeReady(0);
+    while (try link.b.readReady()) {}
+    try t.expectEqual(@as(u64, 77), (try expectFrame(&link.b)).wm_echo.journal_wm);
+    try t.expectEqual(@as(u64, 88), (try expectFrame(&link.b)).resync_req.journal_wm);
+    try t.expectEqual(@as(?[]u8, null), try link.b.popFrame());
 }
 
 test "fragmented delivery reassembles" {
-    const fds = try socketPair();
-    var pa = Peer.init(t.allocator);
-    defer pa.deinit();
-    var pb = Peer.init(t.allocator);
-    defer pb.deinit();
-    pa.adopt(fds[0]);
-    pb.adopt(fds[1]);
-
-    // Byte-at-a-time writes exercise the partial-frame path.
-    const frame = try protocol.encode(t.allocator, .{ .tombstone = .{ .ver = .{ .origin = 5, .seq = 6 }, .is_dir = false, .path = "gone" } });
-    defer t.allocator.free(frame);
-    try pa.wbuf.appendSlice(t.allocator, frame);
-    for (0..frame.len) |i| {
-        const n = try posix.write(fds[0], frame[i .. i + 1]);
-        try t.expectEqual(@as(usize, 1), n);
-        try pb.readReady();
-        if (i + 1 < frame.len)
-            try t.expectEqual(@as(?[]u8, null), try pb.popFrame());
+    const link = try Link.create();
+    defer link.destroy();
+    // One credit per pass sends one byte at a time.
+    try link.a.send(.{ .wm_echo = .{ .journal_wm = 99 } });
+    while (link.a.wbuf.items.len > 0) {
+        try t.expectEqual(@as(?[]u8, null), try link.b.popFrame());
+        link.a.rl_tokens = 1;
+        try link.a.writeReady(1);
+        while (try link.b.readReady()) {}
     }
-    const f = (try pb.popFrame()).?;
-    defer t.allocator.free(f);
-    const m = try protocol.decode(f[4..]);
-    try t.expectEqualStrings("gone", m.tombstone.path);
+    try t.expectEqual(@as(u64, 99), (try expectFrame(&link.b)).wm_echo.journal_wm);
 }
 
-test "hello validation: psk, self, version" {
-    var p = Peer.init(t.allocator);
+test "a full socket and a growing queue keep the byte stream intact" {
+    const link = try Link.create();
+    defer link.destroy();
+    link.a.state = .ready;
+    link.b.state = .ready;
+    const chunk = try t.allocator.alloc(u8, 256 * 1024);
+    defer t.allocator.free(chunk);
+    var got: usize = 0;
+    const total = 24;
+    for (0..total) |i| {
+        @memset(chunk, @intCast(i + 1));
+        // Queueing more moves wbuf while a write is waiting to be retried.
+        try link.a.send(.{ .fetch_data = .{ .ver = .{}, .offset = i, .path = "f", .data = chunk } });
+        try link.a.writeReady(0);
+    }
+    try t.expect(link.a.wbuf.items.len > 0); // the socket did fill up
+    while (got < total) {
+        _ = try link.b.readReady();
+        while (try link.b.popFrame()) |f| {
+            defer t.allocator.free(f);
+            const m = (try protocol.decode(f[4..])).fetch_data;
+            try t.expectEqual(@as(u64, got), m.offset);
+            try t.expect(std.mem.allEqual(u8, m.data, @intCast(got + 1)));
+            got += 1;
+        }
+        try link.a.writeReady(0);
+    }
+}
+
+test "HELLO must match the authenticated member" {
+    const link = try Link.create();
+    defer link.destroy();
+    const table = &link.table;
+    const c_id = 0xc;
+    table.find("node-c").?.setId(c_id);
+    const us = 0xa;
+
+    // `a` dialed node-b.
+    const a = &link.a;
+    try t.expectError(error.WrongName, a.checkHello(helloFrom("node-c", 0xb), us, table));
+    try t.expectError(error.UnknownName, a.checkHello(helloFrom("node-x", 0xb), us, table));
+    try t.expectError(error.BadNodeId, a.checkHello(helloFrom("node-b", 0), us, table));
+    try t.expectError(error.OurOwnId, a.checkHello(helloFrom("node-b", us), us, table));
+    try t.expectError(error.IdInUse, a.checkHello(helloFrom("node-b", c_id), us, table));
+    try t.expect(a.state == .handshake);
+    try t.expectEqual(@as(u64, 0), a.node_id);
+
+    try a.checkHello(helloFrom("Node-B", 0xb), us, table);
+    try t.expect(a.state == .ready);
+    try t.expectEqual(@as(u64, 0xb), a.node_id);
+    try t.expectEqual(a.member, table.findId(0xb));
+    try t.expectError(error.RepeatedHello, a.checkHello(helloFrom("node-b", 0xb), us, table));
+
+    // `b` accepted node-a, whose certificate does not cover node-c.  A
+    // plaintext build has nothing to compare the name with.
+    const claimed = link.b.checkHello(helloFrom("node-c", 0xd), 0xb, table);
+    if (plaintext) try claimed else try t.expectError(error.WrongName, claimed);
+}
+
+test "a peer that is not ready may send only small frames" {
+    const link = try Link.create();
+    defer link.destroy();
+    var header: [4]u8 = undefined;
+    std.mem.writeInt(u32, &header, protocol.max_frame_unready + 1, .big);
+    try link.b.rbuf.appendSlice(t.allocator, &header);
+    try t.expectError(error.FrameTooLarge, link.b.popFrame());
+    link.b.state = .ready;
+    try t.expectEqual(@as(?[]u8, null), try link.b.popFrame());
+}
+
+// ---- who gets in ----
+
+const Decision = struct {
+    /// null = refused.
+    trust: ?tls.Trust,
+    member: ?*members.Member,
+    refusal: ?[]const u8,
+};
+
+/// Connect a Peer of node-a, which trusts "ca", to someone who presents
+/// `cert` and follows no rules.  `target` null: they dial us.
+fn decide(pki: *testpki.Dir, table: *const members.Table, cert: ?[]const u8, target: ?*members.Member) !Decision {
+    const alloc = t.allocator;
+    var ctx = try pki.context("a", "node-a", "ca");
+    defer ctx.deinit();
+    var bad_ctx = try pki.attacker(cert);
+    defer bad_ctx.deinit();
+    const fds = try socketPair();
+    defer posix.close(fds[1]);
+    var p = Peer.init(alloc);
     defer p.deinit();
-    var nonce: [protocol.nonce_len]u8 = undefined;
-    @memset(&nonce, 1);
-    const base = protocol.Hello{ .proto = protocol.protocol_version, .node_id = "peer-b", .psk = "right", .nonce = nonce };
+    p.adopt(fds[0], 0);
+    p.outbound = target != null;
+    p.target = target;
+    try p.startTls(ctx, table);
+    // Any member will do for the other side: it verifies nothing.
+    const their_target = if (target == null) table.items.items[0] else null;
+    const them = try tls.TlsConn.create(alloc, bad_ctx, fds[1], table, their_target);
+    defer them.destroy(alloc);
 
-    try p.checkHello(base, "us", "right");
-    try t.expect(p.state == .ready);
-    try t.expectEqualStrings("peer-b", p.node_id.?);
+    var refused = false;
+    for (0..8) |_| {
+        _ = them.doHandshake() catch {};
+        if (p.state != .tls_handshake) break;
+        _ = p.tlsHandshake() catch {
+            refused = true;
+            break;
+        };
+    }
+    var buf: [64]u8 = undefined;
+    if (them.read(&buf)) |r| try t.expect(r != .ok) else |_| {}
+    if (refused) {
+        try t.expect(p.state == .tls_handshake); // sendHello is never reached
+        try t.expectEqual(@as(?*members.Member, null), p.member);
+        return .{ .trust = null, .member = null, .refusal = p.tls_conn.?.refusal };
+    }
+    try t.expect(p.state == .handshake);
+    return .{ .trust = p.tls_conn.?.trust, .member = p.member, .refusal = null };
+}
 
-    var q = Peer.init(t.allocator);
-    defer q.deinit();
-    try t.expectError(error.BadPsk, q.checkHello(base, "us", "wrong"));
-    try t.expectError(error.SelfPeer, q.checkHello(base, "peer-b", "right"));
-    var old = base;
-    old.proto = 99;
-    try t.expectError(error.BadProtocol, q.checkHello(old, "us", "right"));
+/// The mesh the admission tests run in.
+const Mesh = struct {
+    pki: testpki.Dir,
+    table: members.Table,
+    b: *members.Member,
+    c: *members.Member,
+
+    fn init() !Mesh {
+        var pki = try testpki.Dir.init(t.allocator);
+        errdefer pki.deinit();
+        try pki.makeLeaf("a", .{ .san = "DNS:node-a" });
+        try pki.makeLeaf("b", .{ .san = "DNS:node-b" });
+        var table = members.Table.init(t.allocator);
+        errdefer table.deinit();
+        const b = try table.add("node-b", 1);
+        const c = try table.add("node-c", 1);
+        b.tlsa = .none;
+        c.tlsa = .none;
+        return .{ .pki = pki, .table = table, .b = b, .c = c };
+    }
+
+    fn deinit(self: *Mesh) void {
+        self.table.deinit();
+        self.pki.deinit();
+    }
+
+    /// Both directions must accept `cert` as node-b.
+    fn accepts(self: *Mesh, cert: []const u8, trust: tls.Trust) !void {
+        for ([_]?*members.Member{ null, self.b }) |target| {
+            const d = try decide(&self.pki, &self.table, cert, target);
+            if (d.refusal) |why| std.debug.print("{s} refused: {s}\n", .{ cert, why });
+            try t.expectEqual(@as(?tls.Trust, trust), d.trust);
+            try t.expectEqual(@as(?*members.Member, self.b), d.member);
+        }
+    }
+
+    /// Both directions must refuse `cert` for this reason.
+    fn refuses(self: *Mesh, cert: []const u8, why: []const u8) !void {
+        for ([_]?*members.Member{ null, self.b }) |target| {
+            const d = try decide(&self.pki, &self.table, cert, target);
+            try t.expectEqual(@as(?tls.Trust, null), d.trust);
+            try t.expectEqualStrings(why, d.refusal orelse "none");
+        }
+    }
+
+    fn publish(self: *Mesh, usage: dane.Usage, digest: [32]u8) !void {
+        const data = try t.allocator.dupe(u8, &digest);
+        errdefer t.allocator.free(data);
+        const items = try t.allocator.alloc(dane.Record, 1);
+        items[0] = .{ .usage = usage, .selector = .cert, .matching_type = .sha256, .data = data };
+        self.b.tlsa.deinit(t.allocator);
+        self.b.tlsa = .{ .records = .{ .items = items, .data = data } };
+    }
+};
+
+const untrusted = "self-signed certificate in certificate chain";
+const wrong_usage = "certificate does not allow both serverAuth and clientAuth";
+
+test "a member certificate from the CA is accepted in both directions" {
+    if (plaintext) return error.SkipZigTest;
+    var mesh = try Mesh.init();
+    defer mesh.deinit();
+    try mesh.accepts("b", .ca_no_records);
+}
+
+test "no certificate, an untrusted one and a stranger's are refused" {
+    if (plaintext) return error.SkipZigTest;
+    var mesh = try Mesh.init();
+    defer mesh.deinit();
+    try mesh.pki.makeCa("ca2");
+    try mesh.pki.makeLeaf("foreign", .{ .san = "DNS:node-b", .ca = "ca2" });
+    try mesh.pki.makeLeaf("stranger", .{ .san = "DNS:node-x" });
+    try t.expectEqual(@as(?tls.Trust, null), (try decide(&mesh.pki, &mesh.table, null, null)).trust);
+    try mesh.refuses("foreign", untrusted);
+    try mesh.refuses("stranger", "certificate names no configured member");
+}
+
+test "a dialed peer must present the dialed name" {
+    if (plaintext) return error.SkipZigTest;
+    var mesh = try Mesh.init();
+    defer mesh.deinit();
+    const inbound = try decide(&mesh.pki, &mesh.table, "b", null);
+    try t.expectEqual(@as(?*members.Member, mesh.b), inbound.member);
+    const dialed = try decide(&mesh.pki, &mesh.table, "b", mesh.c);
+    try t.expectEqualStrings("certificate belongs to a different member", dialed.refusal.?);
+}
+
+test "wrong usage, expired, wildcard and ambiguous certificates are refused" {
+    if (plaintext) return error.SkipZigTest;
+    var mesh = try Mesh.init();
+    defer mesh.deinit();
+    // Covered by the wildcard, which needs two labels to match anything.
+    (try mesh.table.add("d.mesh.example", 1)).tlsa = .none;
+    const p = &mesh.pki;
+    try p.makeLeaf("server-only", .{ .san = "DNS:node-b", .eku = "serverAuth" });
+    try p.makeLeaf("client-only", .{ .san = "DNS:node-b", .eku = "clientAuth" });
+    try p.makeLeaf("expired", .{ .san = "DNS:node-b", .expired = true });
+    try p.makeLeaf("wildcard", .{ .san = "DNS:*.mesh.example" });
+    try p.makeLeaf("two", .{ .san = "DNS:node-b,DNS:node-c" });
+    try mesh.refuses("server-only", wrong_usage);
+    try mesh.refuses("client-only", wrong_usage);
+    try mesh.refuses("expired", "certificate has expired");
+    try mesh.refuses("wildcard", "certificate names no configured member");
+    try mesh.refuses("two", "certificate names more than one member");
+}
+
+test "usable TLSA records decide alone" {
+    if (plaintext) return error.SkipZigTest;
+    var mesh = try Mesh.init();
+    defer mesh.deinit();
+    try mesh.pki.makeCa("ca2");
+    try mesh.pki.makeLeaf("foreign", .{ .san = "DNS:node-b", .ca = "ca2" });
+
+    // A pinned leaf and a pinned private root need no CA.
+    try mesh.publish(.dane_ee, try mesh.pki.certSha256("foreign.pem"));
+    try mesh.accepts("foreign", .dane);
+    try mesh.publish(.dane_ta, try mesh.pki.certSha256("ca2.pem"));
+    try mesh.accepts("foreign", .dane);
+
+    // The CA would accept "b"; the records do not.
+    for ([_]?*members.Member{ null, mesh.b }) |target| {
+        const d = try decide(&mesh.pki, &mesh.table, "b", target);
+        try t.expectEqual(@as(?tls.Trust, null), d.trust);
+        try t.expect(d.refusal != null);
+    }
+}
+
+test "without a usable TLSA record the CA decides" {
+    if (plaintext) return error.SkipZigTest;
+    var mesh = try Mesh.init();
+    defer mesh.deinit();
+    try mesh.pki.makeCa("ca2");
+    try mesh.pki.makeLeaf("foreign", .{ .san = "DNS:node-b", .ca = "ca2" });
+
+    try mesh.publish(.dane_ee, @splat(0));
+    mesh.b.tlsa.records.items[0] = dane.Record.malformed;
+    try mesh.accepts("b", .ca_no_usable_records);
+    try mesh.refuses("foreign", untrusted);
+
+    mesh.b.tlsa.deinit(t.allocator);
+    mesh.b.tlsa = .unavailable;
+    try mesh.accepts("b", .ca_dane_unavailable);
+    try mesh.refuses("foreign", untrusted);
+
+    // Not looked up yet: nobody can be verified.
+    mesh.b.tlsa = .pending;
+    try mesh.refuses("b", "TLSA lookup for this member has not finished");
 }
 
 test "rate bucket clips writes and parks until refill" {
-    const fds = try socketPair();
-    var p = Peer.init(t.allocator);
-    defer p.deinit();
-    p.adopt(fds[0]);
+    const link = try Link.create();
+    defer link.destroy();
+    const p = &link.a;
 
     const now: i64 = 1_000_000;
     const limit: u64 = 1000; // bytes/sec

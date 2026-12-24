@@ -17,11 +17,19 @@
 //! (onAnnounce guard), and a result that lands under a newer stored record
 //! is reverted on disk (onInstalled).
 //!
+//! DNS lookups and certificate loading run on the offload pool, which
+//! reports through the same wake pipe.
+//!
 //! Event sources: drainer pipe (kernel events), listener (inbound peers),
 //! peer conns (EV_CLEAR reads, armed writes), EVFILT_SIGNAL shutdown, and
 //! a computed kevent timeout covering journal debounce deadlines, peer
-//! reconnect backoff, remote-move expiry, and the ring-seq checkpoint
-//! cadence.  No timers, no polling flags (house async rules).
+//! handshake deadlines and reconnect backoff, TLSA refresh, remote-move
+//! expiry, and the ring-seq checkpoint cadence.  No timers, no polling
+//! flags (house async rules).
+//!
+//! Membership: the peer list decides who may join.  A connection counts as a
+//! member only after its certificate has been matched to one configured name
+//! (peer.zig, tls.zig); before that it can send nothing but HELLO.
 
 const std = @import("std");
 const posix = std.posix;
@@ -38,6 +46,10 @@ const installer = @import("installer.zig");
 const resync = @import("resync.zig");
 const ctl = @import("ctl.zig");
 const tls_mod = @import("tls.zig");
+const members = @import("members.zig");
+const offload = @import("offload.zig");
+const build_options = @import("build_options");
+const plaintext = build_options.plaintext;
 const guard_mod = @import("guard.zig");
 const rdc = @import("rdc.zig");
 
@@ -66,6 +78,20 @@ const gc_interval_ms: i64 = 3_600_000; // tombstone GC cadence (gap #7)
 const repush_interval_ms: i64 = 3_600_000; // watch-root re-push cadence (flag-strip mitigation)
 const journal_retain_count: u64 = 1_000_000; // keep the last N journal entries (GC floor)
 const max_violations: u32 = 8;
+
+const transport = if (plaintext) "plaintext" else "mtls";
+pub const version_text = build_options.version ++ (if (plaintext) " plaintext" else "");
+
+/// Accepted connections that have not proven a member yet.
+const max_unauthenticated: usize = 32;
+/// Pause after accept(2) ran out of descriptors or buffers.
+const accept_pause_ms: i64 = 1_000;
+
+// When to look a member's TLSA records up again.
+const tlsa_ttl_min_ms: i64 = 60_000;
+const tlsa_ttl_max_ms: i64 = 24 * 3_600_000;
+const tlsa_none_ms: i64 = 300_000;
+const tlsa_unavailable_ms: i64 = 60_000;
 
 /// udata sentinel marking ctl-socket client conns on the kqueue (peers
 /// carry *Peer; ctl conns carry this tag's address).
@@ -153,9 +179,10 @@ const Incoming = struct {
     /// rename off the core loop).  Completing entries are exempt from the
     /// stall-timeout sweep — the worker owns them.
     completing: bool = false,
-    /// Gap #10 source-selection: fnv1a64(node_id) of every source already
-    /// tried for this fetch — the announce/resync source first, then NACK
-    /// fallbacks.  Bounded by max_peers (full mesh, no relaying).
+    /// Gap #10 source-selection: node ID of every source already tried for
+    /// this fetch: the announce/resync source first, then fallbacks.  The
+    /// last one is the current source.  Bounded by max_peers (full mesh, no
+    /// relaying).
     tried: [config.max_peers]u64 = [_]u64{0} ** config.max_peers,
     tried_n: u8 = 0,
     /// D36 fetch pipelining: highest byte offset (exclusive) requested
@@ -168,19 +195,19 @@ const Incoming = struct {
     rdc: ?RdcFetch = null,
     rdc_disabled: bool = false,
 
-    fn markTried(self: *Incoming, node_id: []const u8) void {
+    fn markTried(self: *Incoming, node_id: u64) void {
         if (self.wasTried(node_id)) return;
         if (self.tried_n >= self.tried.len) return;
-        self.tried[self.tried_n] = std.hash.Fnv1a_64.hash(node_id);
+        self.tried[self.tried_n] = node_id;
         self.tried_n += 1;
     }
 
-    fn wasTried(self: *const Incoming, node_id: []const u8) bool {
-        const h = std.hash.Fnv1a_64.hash(node_id);
-        for (self.tried[0..self.tried_n]) |h0| {
-            if (h0 == h) return true;
-        }
-        return false;
+    fn wasTried(self: *const Incoming, node_id: u64) bool {
+        return std.mem.indexOfScalar(u64, self.tried[0..self.tried_n], node_id) != null;
+    }
+
+    fn source(self: *const Incoming) u64 {
+        return if (self.tried_n == 0) 0 else self.tried[self.tried_n - 1];
     }
 };
 
@@ -414,7 +441,6 @@ const CompletionWorker = struct {
                 .complete => |j| {
                     posix.close(j.fd);
                     self.alloc.free(j.path);
-                    if (j.ack_peer) |ap| self.alloc.free(ap);
                 },
                 .hash => |j| {
                     self.alloc.free(j.path);
@@ -443,7 +469,6 @@ const CompletionWorker = struct {
             switch (res) {
                 .complete => |r| {
                     self.alloc.free(r.job.path);
-                    if (r.job.ack_peer) |ap| self.alloc.free(ap);
                     if (r.job.rdc_chunks.len > 0) self.alloc.free(r.job.rdc_chunks);
                 },
                 .hash => |r| {
@@ -599,14 +624,22 @@ fn completionMain(comp: *CompletionWorker) void {
 
 pub const Daemon = struct {
     alloc: Allocator,
+    /// The startup config.  Settings that SIGHUP can change are copied into
+    /// the fields below; read those instead.
     cfg: *const config.Config,
-    psk: []const u8,
+    /// Configured members, kept up to date by SIGHUP.
+    table: members.Table,
+    pool: ?*offload.Pool = null,
     cs: ContentSet,
     jr: Journal,
     inst: installer.Installer,
     dev_fd: posix.fd_t,
     kq: c_int = -1,
     listen_fd: posix.fd_t = -1,
+    /// Accepting is paused until then; 0 = not paused.
+    accept_resume_ms: i64 = 0,
+    /// The unauthenticated limit was reached; logged once until it clears.
+    accept_full: bool = false,
     ctl_fd: posix.fd_t = -1,
     wake_rd: posix.fd_t = -1,
     evq: EventQueue,
@@ -620,28 +653,16 @@ pub const Daemon = struct {
     /// st_dev).  One fs per watched tree (no sub-mounts, documented POC
     /// limitation).
     tree_fsid: u64 = 0,
-    resynced: bool = false,
     need_rescan: bool = false,
     /// Gap #17 mass-delete guard (guard.zig): local tombstone storm latch.
     guard: guard_mod.Guard = .{},
     /// Set by main for SIGHUP reload (gap #19); null in unit tests.
     cfg_path: ?[*:0]const u8 = null,
-    /// Daemon-owned PSK after a SIGHUP reload (the startup PSK is borrowed
-    /// from main; reloads must not free it).
-    psk_owned: ?[]u8 = null,
     /// Gap #16: the watched fs is not the one the content set was stamped
     /// against (forced unmount / rebuilt fs) — scans, the root re-push,
     /// and the watch registration are frozen until the mount is fixed and
     /// the daemon restarted.
     fs_frozen: bool = false,
-    /// Gap #7/D35 ack horizon: the latest applied watermark each member
-    /// claimed for OUR journal (from RESYNC_REQ.journal_wm and WM_ECHO),
-    /// keyed by fnv1a64(node_id).  Claims refresh with stream activity —
-    /// echoes ride the receiver's persist points (the 4096-entry boundary
-    /// and the DONE settle), and the checkpoint tail-push gives a quiet
-    /// mesh a stream to echo over at every commit batch.
-    member_claims: [config.max_peers]resync.ClaimSlot =
-        [_]resync.ClaimSlot{.{}} ** config.max_peers,
     last_rescan_ms: i64 = 0,
     last_checkpoint_ms: i64 = 0,
     last_gc_ms: i64 = 0,
@@ -654,7 +675,12 @@ pub const Daemon = struct {
     /// match a fresh stat with the flag clear; otherwise it re-submits.
     pending_hash: std.StringHashMap(bool),
     running: bool = true,
-    tls_ctx: ?tls_mod.TlsContext = null,
+    /// Undefined in plaintext builds.
+    tls_ctx: tls_mod.TlsContext = undefined,
+    tls_loading: bool = false,
+    tls_files_loading: tls_mod.Files = undefined,
+    /// Files of a SIGHUP that arrived while a load was running.
+    tls_load_next: ?tls_mod.Files = null,
     /// D36: live egress limit per peer conn (bytes/sec; 0 = unlimited) and
     /// the fetch pipelining depth (bytes requested ahead of staging).
     /// Both start from config and are SIGHUP-reloadable; the consts are
@@ -675,9 +701,9 @@ pub const Daemon = struct {
     /// peers, ChunkReq answers come from cache after the first cut).
     manifest_cache: std.AutoHashMap(ManifestKey, CachedManifest),
     manifest_cache_order: std.ArrayList(ManifestKey) = .empty,
-    /// Paths with a manifest job on the completion worker; waiters hold
-    /// owned node_id strings (peers can disconnect mid-compute).
-    manifest_inflight: std.StringHashMap(std.ArrayList([]u8)),
+    /// Paths with a manifest job on the completion worker, and the node IDs
+    /// waiting for it (peers can disconnect mid-compute).
+    manifest_inflight: std.StringHashMap(std.ArrayList(u64)),
     /// D37 observability counters.
     rdc_lit_bytes: u64 = 0,
     rdc_copy_bytes: u64 = 0,
@@ -685,8 +711,19 @@ pub const Daemon = struct {
     /// Fresh-id source for RdcFetch plans (see CopyJob.plan_id).
     rdc_plan_seq: u64 = 1,
 
-    pub fn init(alloc: Allocator, cfg: *const config.Config, psk: []const u8, dev_fd: posix.fd_t, wake_rd: posix.fd_t, wake_wr: posix.fd_t) !Daemon {
-        var cs = try ContentSet.open(alloc, cfg.state_dir, cfg.node_id);
+    pub fn init(alloc: Allocator, cfg: *const config.Config, dev_fd: posix.fd_t, wake_rd: posix.fd_t, wake_wr: posix.fd_t) !Daemon {
+        // Before anything is created: a node that cannot prove who it is
+        // must not start.
+        var tls_ctx: tls_mod.TlsContext = undefined;
+        if (!plaintext) {
+            tls_ctx = tls_mod.TlsContext.init(tlsFiles(cfg)) catch |err| {
+                log(.err, "{s}", .{tls_mod.explain(err)});
+                return error.TlsInitFailed;
+            };
+        }
+        errdefer if (!plaintext) tls_ctx.deinit();
+
+        var cs = try ContentSet.open(alloc, cfg.state_dir);
         errdefer cs.close();
 
         // D37: the chunk index is a rebuildable cache — corruption moves
@@ -704,25 +741,6 @@ pub const Daemon = struct {
 
         const inst = try installer.Installer.init(alloc, cfg.replicated_path, cfg.state_dir);
 
-        // TLS context (optional: only when cert+key are configured).
-        var tls_ctx: ?tls_mod.TlsContext = null;
-        if (cfg.tlsEnabled()) {
-            const ca: ?[*:0]const u8 = if (cfg.tls_ca.len > 0)
-                @ptrCast(cfg.tls_ca.ptr)
-            else
-                null;
-            tls_ctx = tls_mod.TlsContext.init(
-                @ptrCast(cfg.tls_cert.ptr),
-                @ptrCast(cfg.tls_key.ptr),
-                ca,
-                cfg.tls_ktls,
-            ) catch |err| {
-                log(.err, "TLS init failed: {s}", .{@errorName(err)});
-                return error.TlsInitFailed;
-            };
-            log(.info, "TLS enabled (KTLS {s})", .{if (cfg.tls_ktls) "offload if kernel supports it" else "disabled by tls_ktls=false"});
-        }
-
         // Completion-worker kick pipe (both ends non-blocking; the worker
         // drops wakeups on a full pipe — one is already pending).
         const kpfds = try posix.pipe();
@@ -734,7 +752,7 @@ pub const Daemon = struct {
         return .{
             .alloc = alloc,
             .cfg = cfg,
-            .psk = psk,
+            .table = members.Table.init(alloc),
             .cs = cs,
             .jr = Journal.init(alloc, 250),
             .inst = inst,
@@ -743,7 +761,7 @@ pub const Daemon = struct {
             .wake_rd = wake_rd,
             .incoming = std.StringHashMap(Incoming).init(alloc),
             .pending_hash = std.StringHashMap(bool).init(alloc),
-            .manifest_inflight = std.StringHashMap(std.ArrayList([]u8)).init(alloc),
+            .manifest_inflight = std.StringHashMap(std.ArrayList(u64)).init(alloc),
             .manifest_cache = std.AutoHashMap(ManifestKey, CachedManifest).init(alloc),
             .tls_ctx = tls_ctx,
             .rate_limit = cfg.rate_limit,
@@ -757,8 +775,33 @@ pub const Daemon = struct {
         };
     }
 
+    fn tlsFiles(cfg: *const config.Config) tls_mod.Files {
+        return .{
+            .name = cfg.name,
+            .cert = cfg.tls_cert,
+            .key = cfg.tls_key,
+            .ca = cfg.tls_ca,
+            .ktls = cfg.tls_ktls,
+        };
+    }
+
     fn stageChange(self: *Daemon, ident: usize, filter: c_short, flags: c_ushort, udata: ?*anyopaque) void {
         self.changes.append(self.alloc, makeKevent(ident, filter, flags, udata)) catch {};
+    }
+
+    /// Forget staged changes for a descriptor about to be closed: close(2)
+    /// removes live filters, but a staged one would hit whatever connection
+    /// gets the same number next.
+    fn purgeChanges(self: *Daemon, fd: posix.fd_t) void {
+        var i: usize = 0;
+        while (i < self.changes.items.len) {
+            const ev = &self.changes.items[i];
+            const is_fd = ev.filter == c_event.EVFILT_READ or ev.filter == c_event.EVFILT_WRITE;
+            if (is_fd and ev.ident == @as(usize, @intCast(fd)))
+                _ = self.changes.orderedRemove(i)
+            else
+                i += 1;
+        }
     }
 
     fn registerPeerFd(self: *Daemon, p: *Peer) void {
@@ -774,26 +817,115 @@ pub const Daemon = struct {
     fn dropPeer(self: *Daemon, p: *Peer, now_ms: i64, why: []const u8) void {
         if (p.state == .closed) return;
         log(.warn, "peer {s} dropped: {s} ({s} fd={d})", .{
-            p.node_id orelse "?",                      why,
-            if (p.outbound) "outbound" else "inbound", p.fd,
+            p.name(), why, if (p.outbound) "outbound" else "inbound", p.fd,
         });
-        if (p.fd >= 0) {
-            self.stageChange(@intCast(p.fd), c_event.EVFILT_READ, c_event.EV_DELETE, null);
-            self.stageChange(@intCast(p.fd), c_event.EVFILT_WRITE, c_event.EV_DELETE, null);
-        }
+        if (p.fd >= 0) self.purgeChanges(p.fd);
         p.disconnected(now_ms);
-        if (!p.outbound) {
-            // Inbound peers are ephemeral: remove from the active set and
-            // defer destruction to the end of the dispatch round (callers
-            // may still hold the pointer until then).
-            for (self.peers.items, 0..) |q, i| {
-                if (q == p) {
-                    _ = self.peers.swapRemove(i);
-                    break;
-                }
+        // Inbound peers are ephemeral.
+        if (!p.outbound) self.forgetPeer(p);
+    }
+
+    /// Remove from the active set.  Destruction waits for the end of the
+    /// dispatch round: callers and harvested events may still hold `p`.
+    fn forgetPeer(self: *Daemon, p: *Peer) void {
+        for (self.peers.items, 0..) |q, i| {
+            if (q == p) {
+                _ = self.peers.swapRemove(i);
+                break;
             }
-            self.dead.append(self.alloc, p) catch {};
         }
+        self.dead.append(self.alloc, p) catch {};
+    }
+
+    /// Admit a configured member: it is dialed as soon as its TLSA lookup
+    /// has finished, and counted for tombstone retention from now on.
+    fn addMember(self: *Daemon, peer: config.PeerName) !void {
+        const m = try self.table.add(peer.name, peer.port);
+        errdefer self.table.remove(m);
+        // Nothing is verified in a plaintext build, so nothing is looked up.
+        if (plaintext) m.tlsa = .none;
+        const p = try self.alloc.create(Peer);
+        errdefer self.alloc.destroy(p);
+        p.* = Peer.init(self.alloc);
+        p.outbound = true;
+        p.target = m;
+        try self.peers.append(self.alloc, p);
+    }
+
+    /// Revoke a member: close its connections, stop dialing it, and pull
+    /// what it was sending from someone else.
+    fn removeMember(self: *Daemon, m: *members.Member, now: i64) void {
+        const id = m.id;
+        var i: usize = 0;
+        while (i < self.peers.items.len) {
+            const p = self.peers.items[i];
+            if (!p.refersTo(m)) {
+                i += 1;
+                continue;
+            }
+            // Dropping removes an inbound peer from the list; an outbound
+            // one is removed here.  Either way slot i has a new occupant.
+            const outbound = p.outbound;
+            self.dropPeer(p, now, "no longer configured");
+            if (outbound) self.forgetPeer(p);
+            p.target = null;
+        }
+        self.table.remove(m);
+        self.moveFetches(id);
+    }
+
+    /// Continue every fetch from node `id` with another source.
+    fn moveFetches(self: *Daemon, id: u64) void {
+        if (id == 0) return;
+        var paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (paths.items) |path| self.alloc.free(path);
+            paths.deinit(self.alloc);
+        }
+        var it = self.incoming.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.completing or e.value_ptr.source() != id) continue;
+            const path = self.alloc.dupe(u8, e.key_ptr.*) catch return; // the stall sweep recovers the rest
+            paths.append(self.alloc, path) catch {
+                self.alloc.free(path);
+                return;
+            };
+        }
+        for (paths.items) |path| {
+            if (self.switchSource(path)) continue;
+            log(.warn, "fetch {s}: source removed and no other peer to ask; aborting", .{path});
+            self.abortIncoming(path);
+        }
+    }
+
+    /// Continue a fetch from a ready peer that has not been tried.  False
+    /// when there is none.
+    fn switchSource(self: *Daemon, path: []const u8) bool {
+        const alt = self.pickAlternateSource(path) orelse return false;
+        const inc = self.incoming.getPtr(path) orelse return false;
+        inc.deadline_ms = peer_mod.nowMs() + fetch_timeout_ms;
+        if (inc.rdc) |*plan| {
+            // D37: the chunk plan restarts against the new source (staged
+            // sparse bytes are discarded; copies re-verify locally).
+            log(.info, "rdc fetch {s} v=({x},{d}): source fallback to {s} (manifest restart)", .{
+                path, inc.ver.origin, inc.ver.seq, alt.name(),
+            });
+            plan.deinit(self.alloc);
+            inc.rdc = RdcFetch{ .plan_id = self.rdc_plan_seq };
+            self.rdc_plan_seq +%= 1;
+            self.inst.abortFetch(path);
+            self.inst.beginFetch(path, inc.*, true) catch return false;
+            self.pushTo(alt, .{ .chunk_req = .{ .ver = inc.ver, .path = path } });
+            return true;
+        }
+        // Same version, so the staged bytes stay; the final hash verifies
+        // the assembly.  D36: the window reseeds at the staged tail.
+        inc.req_hi = self.inst.fetchOffset(path);
+        log(.info, "fetch {s} v=({x},{d}): source fallback to {s} at offset {d}", .{
+            path, inc.ver.origin, inc.ver.seq, alt.name(), inc.req_hi,
+        });
+        self.fillFetchWindow(alt, path);
+        return true;
     }
 
     fn reapDead(self: *Daemon) void {
@@ -805,9 +937,39 @@ pub const Daemon = struct {
         self.dead.clearRetainingCapacity();
     }
 
-    pub fn run(self: *Daemon) !void {
-        const alloc = self.alloc;
+    /// Join the mesh: from here on the local tree is scanned and announced.
+    /// Peers that asked for our records before now get their answer.
+    fn joinMesh(self: *Daemon) void {
+        self.cs.setJoined() catch |err| {
+            log(.err, "cannot record that this node joined: {s}", .{@errorName(err)});
+            return;
+        };
+        self.scanTree("join");
+        var i: usize = 0;
+        while (i < self.peers.items.len) {
+            const p = self.peers.items[i];
+            const wm = p.rs_deferred orelse {
+                i += 1;
+                continue;
+            };
+            p.rs_deferred = null;
+            self.serveResync(p, wm); // may drop p, so look at slot i again
+        }
+    }
 
+    fn scanTree(self: *Daemon, what: []const u8) void {
+        if (self.fs_frozen) return; // gap #16: no scan against the wrong fs
+        const stats = resync.scan(self.alloc, self.cfg.replicated_path, &self.cs, &self.jr, peer_mod.nowMs(), self.scanInflight()) catch |err| {
+            log(.err, "{s} scan failed: {s}; will retry", .{ what, @errorName(err) });
+            self.need_rescan = true;
+            return;
+        };
+        log(.info, "{s} scan: seen={d} new={d} mod={d} del={d} same={d}", .{
+            what, stats.seen, stats.announced_new, stats.announced_modified, stats.announced_deleted, stats.unchanged,
+        });
+    }
+
+    pub fn run(self: *Daemon) !void {
         // The Daemon's address is stable here (init moved it into the
         // caller's frame): wire the worker's installer pointer and spawn.
         self.comp.inst = &self.inst;
@@ -872,18 +1034,8 @@ pub const Daemon = struct {
             self.stageChange(@intCast(self.listen_fd), c_event.EVFILT_READ, c_event.EV_ADD | c_event.EV_CLEAR, null);
             log(.info, "listening on {s}", .{self.cfg.listen});
         }
-        for (self.cfg.peers[0..self.cfg.num_peers]) |peer_text| {
-            const p = try alloc.create(Peer);
-            p.* = Peer.init(alloc);
-            p.outbound = true;
-            p.addr = server.parseHostPort(peer_text) catch {
-                log(.err, "bad peer address {s}", .{peer_text});
-                alloc.destroy(p);
-                continue;
-            };
-            p.next_retry_ms = 0; // dial immediately
-            try self.peers.append(alloc, p);
-        }
+        self.pool = try offload.Pool.create(self.alloc, self.comp.wake_wr);
+        for (self.cfg.peerList()) |peer| try self.addMember(peer);
 
         // Operator control socket (non-fatal: brfsctl degrades to stats).
         if (ctl.listen(ctl.sock_path)) |fd| {
@@ -894,70 +1046,23 @@ pub const Daemon = struct {
             log(.warn, "control socket {s} unavailable: {s}", .{ ctl.sock_path, @errorName(err) });
         }
 
-        // Startup reconciliation (gap #8): a non-primary with an empty set
-        // pulls before announcing; everyone else scans now.
-        self.resynced = self.cfg.primary or self.cs.map.count() > 0;
-        if (self.resynced and !self.fs_frozen) {
-            const stats = try resync.scan(alloc, self.cfg.replicated_path, &self.cs, &self.jr, peer_mod.nowMs(), self.scanInflight());
-            log(.info, "startup scan: seen={d} new={d} mod={d} del={d} same={d}", .{
-                stats.seen, stats.announced_new, stats.announced_modified, stats.announced_deleted, stats.unchanged,
-            });
-        } else {
-            log(.info, "joining as non-primary: suppressing local state until first RESYNC", .{});
-        }
+        // Startup reconciliation (gap #8): a node with blank state pulls
+        // before it announces, or an outdated tree could overwrite the mesh.
+        log(.info, "node {s} id={x} transport={s}", .{ self.cfg.name, self.cs.local_origin, transport });
+        if (self.cs.joined)
+            self.scanTree("startup")
+        else
+            log(.info, "waiting to join: local files are held back until a peer has sent its records (first node of a new mesh: run 'brfsctl seed')", .{});
         try self.cs.flush();
 
-        var evlist: [16]KEvent = undefined;
-        while (self.running) {
-            const now = peer_mod.nowMs();
-            const timeout_ms = self.nextTimeout(now);
-            var ts = std.c.timespec{ .sec = @intCast(@divTrunc(timeout_ms, 1000)), .nsec = @intCast(@rem(timeout_ms, 1000) * 1_000_000) };
-            const nchanges: c_int = @intCast(self.changes.items.len);
-            const changelist: ?[*]const KEvent = if (nchanges > 0) self.changes.items.ptr else null;
-            const nev = kevent(self.kq, changelist, nchanges, &evlist, evlist.len, &ts);
-            self.changes.clearRetainingCapacity();
-            if (nev < 0) {
-                if (std.c._errno().* != 4)
-                    log(.err, "kevent failed errno={d}", .{std.c._errno().*});
-                continue;
-            }
-
-            for (evlist[0..@intCast(nev)]) |*ev| {
-                if (ev.filter == c_event.EVFILT_SIGNAL) {
-                    if (ev.ident == 1) {
-                        log(.info, "SIGHUP: reloading config", .{});
-                        self.reloadConfig();
-                    } else {
-                        log(.info, "signal {d}: shutting down", .{ev.ident});
-                        self.running = false;
-                    }
-                } else if (ev.filter == c_event.EVFILT_READ and ev.udata == null and @as(posix.fd_t, @intCast(ev.ident)) == self.wake_rd) {
-                    self.onWakePipe();
-                } else if (ev.filter == c_event.EVFILT_READ and ev.udata == null and @as(posix.fd_t, @intCast(ev.ident)) == self.listen_fd) {
-                    self.onAccept();
-                } else if (ev.filter == c_event.EVFILT_READ and ev.udata == null and @as(posix.fd_t, @intCast(ev.ident)) == self.ctl_fd) {
-                    self.onCtlAccept();
-                } else if (ev.udata) |ud| {
-                    if (ud == @as(*anyopaque, @ptrCast(&ctl_conn_tag))) {
-                        if (ev.filter == c_event.EVFILT_READ)
-                            self.onCtlReadable(@intCast(ev.ident));
-                        continue;
-                    }
-                    const p: *Peer = @ptrCast(@alignCast(ud));
-                    if (ev.filter == c_event.EVFILT_READ) self.onPeerReadable(p);
-                    if (ev.filter == c_event.EVFILT_WRITE) self.onPeerWritable(p);
-                }
-            }
-
-            self.timerPass();
-            self.reapDead();
-        }
+        while (self.running) self.loopOnce(checkpoint_interval_ms);
 
         // Clean shutdown: stop the completion worker first — its pending
         // results write the content set, so they must land BEFORE the
         // final checkpoint.  close(kick_wr) = persistent EV_EOF: the worker
         // drains remaining jobs and exits.
         log(.info, "shutting down: completion worker drain, checkpoint", .{});
+        if (self.pool) |pool| pool.stop();
         posix.close(self.comp.kick_wr);
         self.comp.kick_wr = -1;
         if (self.comp_thread) |th| {
@@ -975,14 +1080,73 @@ pub const Daemon = struct {
         }
     }
 
+    /// Submit the staged changes, wait for events (at most `wait_max_ms`),
+    /// and handle them and whatever is due.
+    fn loopOnce(self: *Daemon, wait_max_ms: i64) void {
+        var evlist: [16]KEvent = undefined;
+        const timeout_ms = @min(self.nextTimeout(peer_mod.nowMs()), wait_max_ms);
+        var ts = std.c.timespec{ .sec = @intCast(@divTrunc(timeout_ms, 1000)), .nsec = @intCast(@rem(timeout_ms, 1000) * 1_000_000) };
+        const nchanges: c_int = @intCast(self.changes.items.len);
+        const changelist: ?[*]const KEvent = if (nchanges > 0) self.changes.items.ptr else null;
+        const nev = kevent(self.kq, changelist, nchanges, &evlist, evlist.len, &ts);
+        self.changes.clearRetainingCapacity();
+        if (nev < 0) {
+            if (std.c._errno().* != 4)
+                log(.err, "kevent failed errno={d}", .{std.c._errno().*});
+            return;
+        }
+        for (evlist[0..@intCast(nev)]) |*ev| self.onEvent(ev);
+        self.timerPass();
+        self.reapDead();
+    }
+
+    fn onEvent(self: *Daemon, ev: *const KEvent) void {
+        if (ev.filter == c_event.EVFILT_SIGNAL) {
+            if (ev.ident == 1) {
+                log(.info, "SIGHUP: reloading config", .{});
+                self.reloadConfig();
+            } else {
+                log(.info, "signal {d}: shutting down", .{ev.ident});
+                self.running = false;
+            }
+            return;
+        }
+        const fd: posix.fd_t = @intCast(ev.ident);
+        if (ev.udata) |ud| {
+            if (ud == @as(*anyopaque, @ptrCast(&ctl_conn_tag))) {
+                if (ev.filter == c_event.EVFILT_READ) self.onCtlReadable(fd);
+                return;
+            }
+            const p: *Peer = @ptrCast(@alignCast(ud));
+            if (ev.filter == c_event.EVFILT_READ) self.onPeerReadable(p);
+            if (ev.filter == c_event.EVFILT_WRITE) self.onPeerWritable(p);
+        } else if (ev.filter == c_event.EVFILT_READ) {
+            if (fd == self.wake_rd) self.onWakePipe();
+            if (fd == self.listen_fd) self.onAccept();
+            if (fd == self.ctl_fd) self.onCtlAccept();
+        }
+    }
+
     fn nextTimeout(self: *Daemon, now: i64) i64 {
         var best: i64 = checkpoint_interval_ms;
-        if (self.resynced) {
+        if (self.cs.joined) {
             if (self.jr.nextDeadlineIn(now)) |d| best = @min(best, @max(d, 0));
         }
+        if (self.accept_resume_ms > 0)
+            best = @min(best, @max(self.accept_resume_ms - now, 0));
+        for (self.table.items.items) |m| {
+            if (!plaintext and !m.tlsa_in_flight)
+                best = @min(best, @max(m.tlsa_refresh_ms - now, 0));
+        }
         for (self.peers.items) |p| {
-            if (p.outbound and p.state == .closed)
-                best = @min(best, @max(p.next_retry_ms - now, 0));
+            switch (p.state) {
+                // While a lookup runs, its result is the wakeup.
+                .closed => if (p.outbound and !p.resolving and p.target.?.tlsa != .pending) {
+                    best = @min(best, @max(p.next_retry_ms - now, 0));
+                },
+                .connecting, .tls_handshake, .handshake => best = @min(best, @max(p.deadline_ms - now, 0)),
+                .ready => {},
+            }
             var it = p.moves.iterator();
             while (it.next()) |e|
                 best = @min(best, @max(e.value_ptr.deadline_ms - now, 0));
@@ -1009,10 +1173,131 @@ pub const Daemon = struct {
         // echo marker may already have consumed once) still finds the
         // record in place and gets absorbed instead of re-announced.
         self.drainCompletions();
+        self.drainOffload();
         self.batch.clearRetainingCapacity();
         self.evq.take(&self.batch);
         const now = peer_mod.nowMs();
         for (self.batch.items) |*bev| self.onKernelEvent(bev, now);
+    }
+
+    // ---- lookups and certificate loading (offload pool) ----
+
+    fn drainOffload(self: *Daemon) void {
+        const pool = self.pool orelse return;
+        var results: std.ArrayList(offload.Result) = .empty;
+        defer results.deinit(pool.alloc);
+        pool.take(&results) catch |err| {
+            // The results stay in the pool for the next wakeup.
+            log(.err, "cannot collect lookup results: {s}", .{@errorName(err)});
+            return;
+        };
+        const now = peer_mod.nowMs();
+        for (results.items) |*res| {
+            switch (res.*) {
+                .resolve => |*r| {
+                    self.onResolved(r.target, r.addrs, now);
+                    res.deinit(self.alloc);
+                },
+                .tlsa => |*r| {
+                    self.onTlsa(r.target, &r.answer, now);
+                    res.deinit(self.alloc);
+                },
+                .tls_load => |loaded| self.onTlsLoaded(loaded, now),
+            }
+        }
+    }
+
+    /// The member may have been removed, or removed and added again, while
+    /// the lookup ran; in both cases this result has no taker.
+    fn onResolved(self: *Daemon, target: offload.Target, addrs: offload.Addrs, now: i64) void {
+        const m = self.table.findPort(target.name, target.port) orelse return;
+        for (self.peers.items) |p| {
+            if (p.target != m or !p.resolving) continue;
+            p.resolving = false;
+            if (addrs.len == 0) {
+                log(.warn, "peer {s}: name does not resolve", .{m.name});
+                p.disconnected(now);
+                return;
+            }
+            p.addrs = addrs;
+            p.addr_next = 0;
+            p.next_retry_ms = now;
+            return;
+        }
+    }
+
+    /// Takes the records out of `answer`.
+    fn onTlsa(self: *Daemon, target: offload.Target, answer: *offload.TlsaAnswer, now: i64) void {
+        const m = self.table.findPort(target.name, target.port) orelse return;
+        if (!m.tlsa_in_flight) return;
+        m.tlsa_in_flight = false;
+        const wait_ms: i64 = switch (answer.tlsa) {
+            .records => std.math.clamp(@as(i64, answer.ttl_sec) * 1000, tlsa_ttl_min_ms, tlsa_ttl_max_ms),
+            .none => tlsa_none_ms,
+            .pending, .unavailable => tlsa_unavailable_ms,
+        };
+        m.tlsa_refresh_ms = now + wait_ms;
+        // A failed refresh says nothing about the records: dropping known
+        // ones would let an outage turn DANE into plain CA trust.
+        if (answer.tlsa == .unavailable and (m.tlsa == .records or m.tlsa == .none)) {
+            log(.warn, "peer {s}: TLSA lookup failed; keeping the previous answer", .{m.name});
+            return;
+        }
+        if (std.meta.activeTag(m.tlsa) != std.meta.activeTag(answer.tlsa)) {
+            switch (answer.tlsa) {
+                .records => |r| log(.info, "peer {s}: {d} TLSA records", .{ m.name, r.items.len }),
+                .none => log(.info, "peer {s}: no TLSA records; the CA decides", .{m.name}),
+                .pending, .unavailable => log(.warn, "peer {s}: DANE unavailable (TLSA lookup failed); the CA decides", .{m.name}),
+            }
+        }
+        m.tlsa.deinit(self.alloc);
+        m.tlsa = answer.tlsa;
+        answer.tlsa = .none;
+    }
+
+    /// Load certificate, key and CA off the loop.  One load runs at a time;
+    /// a request made meanwhile runs afterwards.
+    fn requestTlsLoad(self: *Daemon, files: tls_mod.Files) void {
+        if (self.tls_loading) {
+            self.tls_load_next = files;
+            return;
+        }
+        const pool = self.pool orelse return;
+        pool.submit(.{ .tls_load = files }) catch |err| {
+            log(.err, "SIGHUP: cannot load certificates: {s}; keeping the running ones", .{@errorName(err)});
+            return;
+        };
+        self.tls_loading = true;
+        self.tls_files_loading = files;
+    }
+
+    fn onTlsLoaded(self: *Daemon, loaded: tls_mod.TlsError!tls_mod.TlsContext, now: i64) void {
+        self.tls_loading = false;
+        const files = self.tls_files_loading;
+        if (loaded) |ctx| {
+            const ca_changed = !std.mem.eql(u8, &ctx.ca_digest, &self.tls_ctx.ca_digest);
+            self.tls_ctx.deinit(); // connections keep their own reference
+            self.tls_ctx = ctx;
+            log(.info, "SIGHUP: certificate {s} loaded (applies to new connections)", .{files.cert});
+            if (ca_changed) self.dropAllPeers(now, "tls_ca changed");
+        } else |err| {
+            log(.err, "SIGHUP: {s}; keeping the running certificates", .{tls_mod.explain(err)});
+        }
+        if (self.tls_load_next) |next| {
+            self.tls_load_next = null;
+            self.requestTlsLoad(next);
+        }
+    }
+
+    fn dropAllPeers(self: *Daemon, now: i64, why: []const u8) void {
+        var i: usize = 0;
+        while (i < self.peers.items.len) {
+            const p = self.peers.items[i];
+            const stays = p.outbound;
+            if (stays) p.backoff_ms = peer_mod.backoff_initial_ms;
+            self.dropPeer(p, now, why);
+            if (stays) i += 1;
+        }
     }
 
     fn onKernelEvent(self: *Daemon, bev: *const events.Event, now: i64) void {
@@ -1479,53 +1764,93 @@ pub const Daemon = struct {
     // ---- peer connections ----
 
     fn onAccept(self: *Daemon) void {
+        if (self.accept_resume_ms > 0) return; // paused
         while (true) {
-            const fd = server.acceptOne(self.listen_fd) catch |err| {
-                log(.err, "accept: {s}", .{@errorName(err)});
-                return;
-            } orelse return;
-            const p = self.alloc.create(Peer) catch {
-                posix.close(fd);
-                return;
-            };
-            p.* = Peer.init(self.alloc);
-            p.adopt(fd);
-            self.peers.append(self.alloc, p) catch {
-                p.deinit();
-                self.alloc.destroy(p);
-                return;
-            };
-            if (self.tls_ctx) |ctx| {
-                p.startTls(ctx) catch {
-                    self.dropPeer(p, peer_mod.nowMs(), "TLS init failed (inbound)");
+            const now = peer_mod.nowMs();
+            const fd = server.acceptOne(self.listen_fd) catch |err| switch (err) {
+                error.ConnectionAborted, error.ProtocolFailure => continue, // gone before we got to it
+                else => {
+                    // Out of descriptors or buffers: retrying at once would
+                    // spin, so stop listening for a moment.
+                    log(.err, "accept: {s}; pausing for {d} ms", .{ @errorName(err), accept_pause_ms });
+                    self.accept_resume_ms = now + accept_pause_ms;
+                    self.stageChange(@intCast(self.listen_fd), c_event.EVFILT_READ, c_event.EV_DELETE, null);
                     return;
-                };
+                },
+            } orelse return;
+            if (self.unauthenticatedCount() >= max_unauthenticated) {
+                posix.close(fd);
+                if (!self.accept_full) log(.warn, "{d} connections without a verified peer: refusing more", .{max_unauthenticated});
+                self.accept_full = true;
+                continue;
             }
-            self.registerPeerFd(p);
-            if (p.state != .tls_handshake)
-                self.sendHello(p);
+            self.accept_full = false;
+            self.adoptInbound(fd, now) catch |err|
+                log(.err, "accept: {s}", .{@errorName(err)});
         }
     }
 
-    fn onPeerWritable(self: *Daemon, p: *Peer) void {
-        if (p.state == .connecting) {
-            _ = p.connectResult() catch {
-                self.dropPeer(p, peer_mod.nowMs(), "connect failed");
+    fn resumeAccept(self: *Daemon) void {
+        self.accept_resume_ms = 0;
+        self.stageChange(@intCast(self.listen_fd), c_event.EVFILT_READ, c_event.EV_ADD | c_event.EV_CLEAR, null);
+    }
+
+    fn unauthenticatedCount(self: *const Daemon) usize {
+        var n: usize = 0;
+        for (self.peers.items) |p| {
+            if (!p.outbound and p.state != .closed and p.state != .ready) n += 1;
+        }
+        return n;
+    }
+
+    /// Takes over `fd`, also on failure.
+    fn adoptInbound(self: *Daemon, fd: posix.fd_t, now: i64) !void {
+        const p = self.alloc.create(Peer) catch |err| {
+            posix.close(fd);
+            return err;
+        };
+        p.* = Peer.init(self.alloc);
+        p.adopt(fd, now);
+        self.peers.append(self.alloc, p) catch |err| {
+            p.deinit();
+            self.alloc.destroy(p);
+            return err;
+        };
+        if (!plaintext) {
+            p.startTls(self.tls_ctx, &self.table) catch |err| {
+                self.dropPeer(p, now, @errorName(err));
                 return;
             };
-            log(.info, "connected to peer {s}", .{peerName(p)});
-            self.stageChange(@intCast(p.fd), c_event.EVFILT_READ, c_event.EV_ADD | c_event.EV_CLEAR, p);
-            if (self.tls_ctx) |ctx| {
-                p.startTls(ctx) catch {
-                    self.dropPeer(p, peer_mod.nowMs(), "TLS init failed (outbound)");
-                    return;
-                };
-                self.driveTlsHandshake(p);
-            } else {
-                self.sendHello(p);
-            }
-            return;
         }
+        self.registerPeerFd(p);
+        if (plaintext) self.sendHello(p);
+    }
+
+    fn onConnected(self: *Daemon, p: *Peer) void {
+        const now = peer_mod.nowMs();
+        p.connectResult(now) catch |err| {
+            self.dialFailed(p, now, @errorName(err));
+            return;
+        };
+        log(.info, "connected to peer {s}", .{p.name()});
+        self.stageChange(@intCast(p.fd), c_event.EVFILT_READ, c_event.EV_ADD | c_event.EV_CLEAR, p);
+        if (plaintext) return self.sendHello(p);
+        p.startTls(self.tls_ctx, &self.table) catch |err| {
+            self.dropPeer(p, now, @errorName(err));
+            return;
+        };
+        self.driveTlsHandshake(p);
+    }
+
+    fn dialFailed(self: *Daemon, p: *Peer, now: i64, why: []const u8) void {
+        log(.warn, "peer {s}: connect to {f} failed: {s}", .{ p.name(), p.addrs.items[p.addr_next - 1], why });
+        self.purgeChanges(p.fd);
+        p.connectFailed(now);
+    }
+
+    fn onPeerWritable(self: *Daemon, p: *Peer) void {
+        if (p.state == .closed) return; // harvested before it was dropped
+        if (p.state == .connecting) return self.onConnected(p);
         if (p.state == .tls_handshake) {
             self.driveTlsHandshake(p);
             return;
@@ -1536,27 +1861,36 @@ pub const Daemon = struct {
     }
 
     fn onPeerReadable(self: *Daemon, p: *Peer) void {
+        if (p.state == .closed) return; // harvested before it was dropped
         if (p.state == .connecting) return; // completion is the WRITE event
         if (p.state == .tls_handshake) {
             self.driveTlsHandshake(p);
             return;
         }
-        p.readReady() catch {
-            self.dropPeer(p, peer_mod.nowMs(), "read failed");
-            return;
-        };
         while (true) {
-            const frame = p.popFrame() catch {
-                self.dropPeer(p, peer_mod.nowMs(), "protocol violation");
+            const more = p.readReady() catch |err| {
+                self.dropPeer(p, peer_mod.nowMs(), @errorName(err));
+                return;
+            };
+            if (!more) return;
+            self.handleFrames(p);
+            if (p.state == .closed) return;
+        }
+    }
+
+    /// Handle every complete frame in rbuf.  `p` may be closed afterwards.
+    fn handleFrames(self: *Daemon, p: *Peer) void {
+        while (p.state != .closed) {
+            const frame = p.popFrame() catch |err| {
+                self.dropPeer(p, peer_mod.nowMs(), @errorName(err));
                 return;
             } orelse return;
             defer self.alloc.free(frame);
-            const msg = protocol.decode(frame[4..]) catch {
-                self.dropPeer(p, peer_mod.nowMs(), "bad frame");
+            const msg = protocol.decode(frame[4..]) catch |err| {
+                self.dropPeer(p, peer_mod.nowMs(), @errorName(err));
                 return;
             };
             self.onMessage(p, msg);
-            if (p.state == .closed) return; // we dropped it mid-dispatch
         }
     }
 
@@ -1588,19 +1922,25 @@ pub const Daemon = struct {
             self.stageChange(@intCast(p.fd), c_event.EVFILT_WRITE, c_event.EV_ADD | c_event.EV_CLEAR, p);
     }
 
-    /// Drive the TLS handshake forward.  Called from onPeerReadable and
-    /// onPeerWritable when the peer is in .tls_handshake state.  On
-    /// completion, sends HELLO.  On want_read/want_write, re-arms the
-    /// appropriate kqueue filter (already done via EV_CLEAR on the fd).
+    /// Drive the TLS handshake forward, on read and write events.  When it
+    /// completes, the other end is a verified member and gets our HELLO.
     fn driveTlsHandshake(self: *Daemon, p: *Peer) void {
-        const result = p.tlsHandshake() catch {
-            self.dropPeer(p, peer_mod.nowMs(), "TLS handshake failed");
+        const result = p.tlsHandshake() catch |err| {
+            const refusal = if (p.tls_conn) |tc| tc.refusal else null;
+            self.dropPeer(p, peer_mod.nowMs(), refusal orelse @errorName(err));
             return;
         };
         switch (result) {
             .complete => {
-                log(.info, "TLS handshake complete with {s}", .{peerName(p)});
+                const tc = p.tls_conn.?;
+                const kernel = tc.ktls();
+                log(.info, "TLS with {s}: {s}, {s}, ktls_tx={d} ktls_rx={d}", .{
+                    p.name(), tc.trust.text(), tc.cipher(), @intFromBool(kernel.tx), @intFromBool(kernel.rx),
+                });
                 self.sendHello(p);
+                // The peer's HELLO may have arrived with its last handshake
+                // message; EV_CLEAR will not report those bytes again.
+                self.onPeerReadable(p);
             },
             .want_read => {
                 // EV_CLEAR on the READ filter is already armed.
@@ -1612,25 +1952,26 @@ pub const Daemon = struct {
     }
 
     fn sendHello(self: *Daemon, p: *Peer) void {
-        var nonce: [protocol.nonce_len]u8 = undefined;
-        std.crypto.random.bytes(&nonce);
         self.pushTo(p, .{ .hello = .{
             .proto = protocol.protocol_version,
-            .node_id = self.cfg.node_id,
-            .psk = self.psk,
-            .nonce = nonce,
+            .node_id = self.cs.local_origin,
+            .name = self.cfg.name,
         } });
     }
 
     fn onMessage(self: *Daemon, p: *Peer, msg: protocol.Message) void {
         const now = peer_mod.nowMs();
+        if (p.state != .ready and msg != .hello) {
+            self.dropPeer(p, now, "message before HELLO");
+            return;
+        }
         switch (msg) {
             .hello => |m| {
-                p.checkHello(m, self.cfg.node_id, self.psk) catch |err| {
+                p.checkHello(m, self.cs.local_origin, &self.table) catch |err| {
                     self.dropPeer(p, now, @errorName(err));
                     return;
                 };
-                log(.info, "peer {s} handshake OK ({s})", .{ p.node_id.?, if (p.outbound) "outbound" else "inbound" });
+                log(.info, "peer {s} handshake OK ({s}, id={x})", .{ p.name(), if (p.outbound) "outbound" else "inbound", p.node_id });
                 if (self.dedupMesh(p, now)) return; // p lost the dedup
                 self.sendResyncReq(p, false);
             },
@@ -1644,14 +1985,14 @@ pub const Daemon = struct {
             .resync_req => |m| self.onResyncReq(p, m),
             .resync_entry => |m| self.onResyncEntry(p, m),
             .resync_done => |m| self.onResyncDone(p, m),
-            .wm_echo => |m| self.onWmEcho(p, m),
+            .wm_echo => |m| onWmEcho(p, m),
             .move_from => |m| {
                 if (p.state != .ready) return;
                 p.noteRemoteMove(m.cookie, m.path, m.ver, m.is_dir, now) catch {};
             },
             .move_to => |m| self.onMoveTo(p, m),
             .nack => |m| {
-                log(.warn, "NACK from {s}: {s} v=({x},{d}) code={d}", .{ peerName(p), m.path, m.ver.origin, m.ver.seq, m.code });
+                log(.warn, "NACK from {s}: {s} v=({x},{d}) code={d}", .{ p.name(), m.path, m.ver.origin, m.ver.seq, m.code });
                 // Only act on a NACK for the CURRENT attempt: a stale NACK
                 // from a superseded fetch must not kill a fresh one, and a
                 // completing fetch belongs to the worker.
@@ -1675,71 +2016,37 @@ pub const Daemon = struct {
                     }
                     return;
                 }
-                // D37: CHUNK_REQ nack-missing — same gap #10 fallback, but
-                // the chunk plan restarts against the new source (staged
-                // sparse bytes are discarded; copies re-verify locally).
-                if (m.code == nack_missing and cur.rdc != null) {
-                    if (self.pickAlternateSource(m.path)) |alt| {
-                        log(.info, "rdc fetch {s} v=({x},{d}): source fallback {s} -> {s} (manifest restart)", .{
-                            m.path, m.ver.origin, m.ver.seq, peerName(p), peerName(alt),
-                        });
-                        if (self.incoming.getPtr(m.path)) |mp| {
-                            mp.deadline_ms = now + fetch_timeout_ms;
-                            if (mp.rdc) |*rs| rs.deinit(self.alloc);
-                            mp.rdc = RdcFetch{};
-                            mp.rdc.?.plan_id = self.rdc_plan_seq;
-                            self.rdc_plan_seq +%= 1;
-                            self.inst.abortFetch(m.path);
-                            self.inst.beginFetch(m.path, mp.*, true) catch return;
-                        }
-                        self.pushTo(alt, .{ .chunk_req = .{ .ver = m.ver, .path = m.path } });
-                        return;
-                    }
-                }
-                if (m.code == nack_missing) {
-                    // Gap #10 source-selection: the announce source doesn't
-                    // hold the content — fall back to another ready peer,
-                    // keeping the staged bytes (same version; the final
-                    // hash verifies the assembly).
-                    if (self.pickAlternateSource(m.path)) |alt| {
-                        const off = self.inst.fetchOffset(m.path);
-                        log(.info, "fetch {s} v=({x},{d}): source fallback {s} -> {s} at offset {d}", .{
-                            m.path, m.ver.origin, m.ver.seq, peerName(p), peerName(alt), off,
-                        });
-                        if (self.incoming.getPtr(m.path)) |mp| {
-                            mp.deadline_ms = now + fetch_timeout_ms;
-                            // D36: staged bytes stay, so the new source's
-                            // window reseeds at the staged tail.
-                            mp.req_hi = off;
-                        }
-                        self.fillFetchWindow(alt, m.path);
-                        return;
-                    }
-                }
-                if (m.code == nack_missing or m.code == nack_stale) {
-                    self.inst.abortFetch(m.path);
-                    if (self.incoming.fetchRemove(m.path)) |kv| self.freeIncoming(kv);
-                }
+                // Gap #10 source-selection: the announce source doesn't hold
+                // the content, so ask another ready peer.
+                if (m.code == nack_missing and self.switchSource(m.path)) return;
+                if (m.code == nack_missing or m.code == nack_stale)
+                    self.abortIncoming(m.path);
             },
         }
     }
 
-    /// One TCP conn per pair: the larger node_id keeps its OUTBOUND conn.
+    /// One TCP conn per pair: the larger node ID keeps its OUTBOUND conn.
     /// Returns true if p itself was dropped (caller must stop using p —
     /// inbound peers are queued for destruction).
     fn dedupMesh(self: *Daemon, p: *Peer, now: i64) bool {
-        for (self.peers.items) |q| {
-            if (q == p or q.node_id == null or p.node_id == null) continue;
-            if (!std.mem.eql(u8, q.node_id.?, p.node_id.?)) continue;
-            if (q.state != .ready and q.state != .handshake) continue;
-            const we_keep_outbound = std.mem.order(u8, self.cfg.node_id, p.node_id.?) == .gt;
-            const drop_p = if (we_keep_outbound) !p.outbound else p.outbound;
-            if (drop_p) {
+        var i: usize = 0;
+        while (i < self.peers.items.len) {
+            const q = self.peers.items[i];
+            if (q == p or q.state != .ready or q.member != p.member) {
+                i += 1;
+                continue;
+            }
+            // A second connection in the same direction, or from a new node
+            // ID, means the member restarted or was replaced and q is dead.
+            const superseded = q.outbound == p.outbound or q.node_id != p.node_id;
+            const keep_outbound = self.cs.local_origin > p.node_id;
+            if (!superseded and p.outbound != keep_outbound) {
                 self.dropPeer(p, now, "mesh dedup");
                 return true;
             }
-            self.dropPeer(q, now, "mesh dedup");
-            return false;
+            const stays = q.outbound; // an inbound peer leaves the list
+            self.dropPeer(q, now, if (superseded) "superseded by a newer connection" else "mesh dedup");
+            if (stays) i += 1;
         }
         return false;
     }
@@ -1762,7 +2069,7 @@ pub const Daemon = struct {
     fn onAnnounce(self: *Daemon, p: *Peer, m: protocol.Announce) void {
         if (p.state != .ready) return;
         log(.info, "recv announce {s} v=({x},{d}) size={d} from {s}", .{
-            m.path, m.ver.origin, m.ver.seq, m.size, peerName(p),
+            m.path, m.ver.origin, m.ver.seq, m.size, p.name(),
         });
         // A fetch already in flight for this path+ver (the unpaired-MOVE_TO
         // fallback): the sender's pre-chunk ANNOUNCE carries the real meta.
@@ -1808,11 +2115,11 @@ pub const Daemon = struct {
                     // the deleting side has no local copy to quarantine.
                     if (rec.state == .deleted)
                         log(.info, "resurrect {s}: peer {s} v=({x},{d}) wins over tombstone", .{
-                            m.path, peerName(p), m.ver.origin, m.ver.seq,
+                            m.path, p.name(), m.ver.origin, m.ver.seq,
                         })
                     else
                         log(.info, "conflict {s}: peer {s} v=({x},{d}) wins over local", .{
-                            m.path, peerName(p), m.ver.origin, m.ver.seq,
+                            m.path, p.name(), m.ver.origin, m.ver.seq,
                         });
                 },
             }
@@ -1844,7 +2151,7 @@ pub const Daemon = struct {
     fn startFetch(self: *Daemon, p: *Peer, path: []const u8, ver: Version, size: u64, sha: [32]u8, mode: u16, mtime_sec: i64, mtime_nsec: u32) void {
         var meta = Incoming{ .ver = ver, .size = size, .sha256 = sha, .mode = mode, .mtime_sec = mtime_sec, .mtime_nsec = mtime_nsec, .deadline_ms = peer_mod.nowMs() + fetch_timeout_ms };
         // Gap #10: the announce/resync source is always the FIRST choice.
-        if (p.node_id) |nid| meta.markTried(nid);
+        meta.markTried(p.node_id);
         const gop = self.incoming.getOrPut(path) catch return;
         if (!gop.found_existing)
             gop.key_ptr.* = self.alloc.dupe(u8, path) catch return;
@@ -1905,9 +2212,8 @@ pub const Daemon = struct {
         const inc = self.incoming.getPtr(path) orelse return null;
         for (self.peers.items) |q| {
             if (q.state != .ready) continue;
-            const nid = q.node_id orelse continue;
-            if (inc.wasTried(nid)) continue;
-            inc.markTried(nid);
+            if (inc.wasTried(q.node_id)) continue;
+            inc.markTried(q.node_id);
             return q;
         }
         return null;
@@ -1920,14 +2226,14 @@ pub const Daemon = struct {
         if (p.state != .ready) return;
         const rec = self.cs.lookup(m.path) orelse {
             log(.info, "fetch_req {s} v=({x},{d}) off={d} from {s}: NACK missing (no record)", .{
-                m.path, m.ver.origin, m.ver.seq, m.offset, peerName(p),
+                m.path, m.ver.origin, m.ver.seq, m.offset, p.name(),
             });
             self.sendNack(p, m.path, m.ver, nack_missing);
             return;
         };
         if (rec.state != .live or rec.is_dir) {
             log(.info, "fetch_req {s} v=({x},{d}) off={d} from {s}: NACK missing (state)", .{
-                m.path, m.ver.origin, m.ver.seq, m.offset, peerName(p),
+                m.path, m.ver.origin, m.ver.seq, m.offset, p.name(),
             });
             self.sendNack(p, m.path, m.ver, nack_missing);
             return;
@@ -1966,7 +2272,7 @@ pub const Daemon = struct {
             data = buf[0..n];
         }
         log(.info, "fetch_req {s} v=({x},{d}) off={d} from {s}: serving {d} bytes", .{
-            m.path, m.ver.origin, m.ver.seq, m.offset, peerName(p), data.len,
+            m.path, m.ver.origin, m.ver.seq, m.offset, p.name(), data.len,
         });
         self.pushTo(p, .{ .fetch_data = .{ .ver = m.ver, .offset = m.offset, .path = m.path, .data = data } });
     }
@@ -2061,7 +2367,7 @@ pub const Daemon = struct {
         // Resolve the install's own nameless self events from the first
         // moment they can arrive (they may beat the completion result).
         self.cs.learnId(self.tree_fsid, job.fileid, job.gen, m.path) catch {};
-        if (p.node_id) |nid| job.ack_peer = self.alloc.dupe(u8, nid) catch null;
+        job.ack_peer = p.node_id;
         if (self.incoming.getPtr(m.path)) |e| e.completing = true;
         _ = self.comp.submit(.{ .complete = job });
         log(.info, "install queued {s} v=({x},{d}) size={d}", .{ m.path, m.ver.origin, m.ver.seq, meta.size });
@@ -2190,17 +2496,13 @@ pub const Daemon = struct {
 
         // One chunk pass per content version in flight; later requesters
         // wait by node_id (a disconnect simply never gets its stream).
-        const nid = p.node_id orelse return;
-        const gop = self.manifest_inflight.getOrPut(m.path) catch return;
-        if (gop.found_existing) {
-            const owned = self.alloc.dupe(u8, nid) catch return;
-            gop.value_ptr.append(self.alloc, owned) catch self.alloc.free(owned);
+        if (self.manifest_inflight.getPtr(m.path)) |waiters| {
+            // A repeated request must not queue a second stream.
+            if (std.mem.indexOfScalar(u64, waiters.items, p.node_id) == null)
+                waiters.append(self.alloc, p.node_id) catch {}; // the fetch times out and retries
             return;
         }
-        gop.key_ptr.* = self.alloc.dupe(u8, m.path) catch return;
-        gop.value_ptr.* = .empty;
-        const owned_nid = self.alloc.dupe(u8, nid) catch return;
-        gop.value_ptr.append(self.alloc, owned_nid) catch self.alloc.free(owned_nid);
+        self.addInflight(m.path, p.node_id) catch return;
 
         const abs = self.inst.absPath(m.path) catch {
             self.freeInflight(m.path);
@@ -2217,10 +2519,18 @@ pub const Daemon = struct {
         }
     }
 
+    fn addInflight(self: *Daemon, path: []const u8, waiter: u64) !void {
+        const key = try self.alloc.dupe(u8, path);
+        errdefer self.alloc.free(key);
+        var waiters: std.ArrayList(u64) = .empty;
+        errdefer waiters.deinit(self.alloc);
+        try waiters.append(self.alloc, waiter);
+        try self.manifest_inflight.put(key, waiters);
+    }
+
     fn freeInflight(self: *Daemon, path: []const u8) void {
         if (self.manifest_inflight.fetchRemove(path)) |kv0| {
             var kv = kv0;
-            for (kv.value.items) |w| self.alloc.free(w);
             kv.value.deinit(self.alloc);
             self.alloc.free(kv.key);
         }
@@ -2237,7 +2547,6 @@ pub const Daemon = struct {
 
         const kv = self.manifest_inflight.fetchRemove(path) orelse return;
         defer {
-            for (kv.value.items) |w| self.alloc.free(w);
             var v = kv.value;
             v.deinit(self.alloc);
             self.alloc.free(kv.key);
@@ -2255,15 +2564,11 @@ pub const Daemon = struct {
             rec.size == res.size and std.mem.eql(u8, &rec.sha256, &res.sha256);
         if (!fresh) {
             log(.info, "manifest {s}: record moved during chunking; waiters get stale-nack", .{path});
-            for (self.peers.items) |q| {
-                if (q.state != .ready or q.node_id == null) continue;
-                for (waiters) |w| {
-                    if (std.mem.eql(u8, q.node_id.?, w)) {
-                        self.sendNack(q, path, res.job.ver, nack_stale);
-                        if (rec.state == .live and !rec.is_dir)
-                            self.announceRecord(q, path, rec);
-                    }
-                }
+            for (waiters) |id| {
+                const q = self.readyPeer(id) orelse continue;
+                self.sendNack(q, path, res.job.ver, nack_stale);
+                if (rec.state == .live and !rec.is_dir)
+                    self.announceRecord(q, path, rec);
             }
             return;
         }
@@ -2280,20 +2585,23 @@ pub const Daemon = struct {
         const key = ManifestKey{ .fileid = res.fileid, .gen = res.gen };
         self.cacheManifest(key, .{ .size = res.size, .sha256 = res.sha256, .raw = raw.items }) catch {
             // Cache is advisory: serve the fresh cut even without it.
-            for (self.peers.items) |q| {
-                if (q.state != .ready or q.node_id == null) continue;
-                for (waiters) |w|
-                    if (std.mem.eql(u8, q.node_id.?, w))
-                        self.streamManifestRaw(q, path, rec, res.chunks);
+            for (waiters) |id| {
+                const q = self.readyPeer(id) orelse continue;
+                self.streamManifestRaw(q, path, rec, res.chunks);
             }
             return;
         };
-        for (self.peers.items) |q| {
-            if (q.state != .ready or q.node_id == null) continue;
-            for (waiters) |w|
-                if (std.mem.eql(u8, q.node_id.?, w))
-                    self.streamManifest(q, path, rec, self.manifest_cache.get(key).?.raw);
+        for (waiters) |id| {
+            const q = self.readyPeer(id) orelse continue;
+            self.streamManifest(q, path, rec, self.manifest_cache.get(key).?.raw);
         }
+    }
+
+    fn readyPeer(self: *Daemon, id: u64) ?*Peer {
+        for (self.peers.items) |q| {
+            if (q.state == .ready and q.node_id == id) return q;
+        }
+        return null;
     }
 
     fn cacheManifest(self: *Daemon, key: ManifestKey, val: CachedManifest) !void {
@@ -2556,7 +2864,7 @@ pub const Daemon = struct {
         // Resolve the install's own nameless self events from the first
         // moment they can arrive (they may beat the completion result).
         self.cs.learnId(self.tree_fsid, job.fileid, job.gen, path) catch {};
-        if (p.node_id) |nid| job.ack_peer = self.alloc.dupe(u8, nid) catch null;
+        job.ack_peer = p.node_id;
         if (self.incoming.getPtr(path)) |e| e.completing = true;
         _ = self.comp.submit(.{ .complete = job });
         log(.info, "install queued {s} v=({x},{d}) size={d}", .{ path, meta.ver.origin, meta.ver.seq, meta.size });
@@ -2616,7 +2924,6 @@ pub const Daemon = struct {
     fn onInstalled(self: *Daemon, res: *installer.CompleteResult) void {
         const path = res.job.path;
         defer self.alloc.free(path);
-        defer if (res.job.ack_peer) |ap| self.alloc.free(ap);
         defer if (res.job.quarantined) |q| self.alloc.free(q);
         // Indexed on success (arm clears the slice); dropped otherwise.
         defer if (res.job.rdc_chunks.len > 0) self.alloc.free(res.job.rdc_chunks);
@@ -2680,16 +2987,8 @@ pub const Daemon = struct {
         }
         // ACK the serving node if still connected (advisory; a missing ACK
         // is a no-op on the sender).
-        if (res.job.ack_peer) |nid| {
-            for (self.peers.items) |q| {
-                if (q.state == .ready and q.node_id != null and
-                    std.mem.eql(u8, q.node_id.?, nid))
-                {
-                    self.pushTo(q, .{ .fetch_ack = .{ .ver = res.job.ver, .path = path, .sha256 = res.job.sha256 } });
-                    break;
-                }
-            }
-        }
+        if (self.readyPeer(res.job.ack_peer)) |q|
+            self.pushTo(q, .{ .fetch_ack = .{ .ver = res.job.ver, .path = path, .sha256 = res.job.sha256 } });
         // The install's echo window closes here (both kernel events of the
         // install had their chance to swallow on the identity marker).
         self.jr.clearEcho(path);
@@ -2747,7 +3046,7 @@ pub const Daemon = struct {
         if (!rec.ver.eql(m.ver)) return; // we've moved on
         if (std.mem.eql(u8, &rec.sha256, &m.sha256)) return;
         // Receiver installed different bytes: re-serve once it re-requests.
-        log(.warn, "FETCH_ACK hash mismatch for {s} from {s}; expecting re-fetch", .{ m.path, peerName(p) });
+        log(.warn, "FETCH_ACK hash mismatch for {s} from {s}; expecting re-fetch", .{ m.path, p.name() });
     }
 
     fn onTombstone(self: *Daemon, p: *Peer, m: protocol.Tombstone) void {
@@ -3018,47 +3317,46 @@ pub const Daemon = struct {
         // peer (D35).  entryAction idempotently ignores anything replayed.
         var rr = protocol.ResyncReq{ .journal_wm = 0 };
         p.rs_jseq = 0; // a fresh stream restarts the in-flight high-water
-        if (!full) {
-            if (p.node_id) |nid|
-                rr.journal_wm = self.cs.journalWm(contentset.nodeOrigin(nid));
-        }
+        if (!full) rr.journal_wm = self.cs.journalWm(p.node_id);
         self.pushTo(p, .{ .resync_req = rr });
     }
 
-    /// D35 ack horizon: record the member's claimed watermark for OUR
-    /// journal (RESYNC_REQ journal_wm on the serve side; WM_ECHO from
-    /// peers we serve).
-    fn noteMemberClaim(self: *Daemon, node_id: []const u8, wm: u64) void {
-        _ = resync.noteClaim(&self.member_claims, node_id, wm);
-    }
-
-    /// D35 horizon predicate: true when every configured peer has claimed
+    /// D35 horizon predicate: true when every configured member has claimed
     /// a watermark covering the record's journal_seq.  A member never
     /// heard from keeps TTL as the only retention bound (a wiped member
     /// rejoining later resurrects — accepted; that is the TTL window's
     /// documented failure mode).
     fn ackCovers(ctx: *const anyopaque, rec: contentset.Record) bool {
         const self: *const Daemon = @ptrCast(@alignCast(ctx));
-        return resync.claimsCover(&self.member_claims, self.cfg.num_peers, rec.journal_seq);
+        return self.table.covers(rec.journal_seq);
     }
 
     fn onResyncReq(self: *Daemon, p: *Peer, m: protocol.ResyncReq) void {
         if (p.state != .ready) return;
         // D35: the requester's watermark doubles as its ack-horizon claim.
-        if (p.node_id) |nid| self.noteMemberClaim(nid, m.journal_wm);
-        if (self.cs.journalDiffable(m.journal_wm)) {
-            self.serveResyncDiff(p, m.journal_wm);
+        p.member.?.claim = m.journal_wm;
+        // Before joining, our set is empty or incomplete.  Answering would
+        // make another blank node believe it has joined the mesh.
+        if (!self.cs.joined) {
+            p.rs_deferred = m.journal_wm;
             return;
         }
-        self.serveFullPull(p);
+        self.serveResync(p, m.journal_wm);
+    }
+
+    fn serveResync(self: *Daemon, p: *Peer, wm: u64) void {
+        if (self.cs.journalDiffable(wm)) {
+            self.serveResyncDiff(p, wm);
+        } else {
+            self.serveFullPull(p);
+        }
     }
 
     /// D35: a peer we serve reports its settled watermark for OUR journal
     /// — ack-horizon evidence at par with the RESYNC_REQ claim, but
     /// flowing with stream activity instead of reconnects.
-    fn onWmEcho(self: *Daemon, p: *Peer, m: protocol.WmEcho) void {
-        if (p.state != .ready) return;
-        if (p.node_id) |nid| self.noteMemberClaim(nid, m.journal_wm);
+    fn onWmEcho(p: *Peer, m: protocol.WmEcho) void {
+        p.member.?.claim = m.journal_wm;
     }
 
     /// Full-record pull: no usable watermark (first contact, GC'd range,
@@ -3089,7 +3387,7 @@ pub const Daemon = struct {
         p.rs_served = head;
         p.rs_served_valid = true;
         self.pushTo(p, .{ .resync_done = .{ .count = count, .journal_head = head } });
-        log(.info, "served RESYNC to {s}: {d} entries (full pull)", .{ peerName(p), count });
+        log(.info, "served RESYNC to {s}: {d} entries (full pull)", .{ p.name(), count });
     }
 
     /// Phase 3b: stream only what the requester's watermark misses, in
@@ -3107,7 +3405,7 @@ pub const Daemon = struct {
         // Start line is also the resume-progress evidence the rig test
         // parses (a killed stream's completion line never prints).
         if (wm < head)
-            log(.info, "serving RESYNC diff to {s} from journal seq {d} (head {d})", .{ peerName(p), wm + 1, head });
+            log(.info, "serving RESYNC diff to {s} from journal seq {d} (head {d})", .{ p.name(), wm + 1, head });
         const Ctx = struct {
             p: *Peer,
             ok: bool = true,
@@ -3140,7 +3438,7 @@ pub const Daemon = struct {
         while (from <= head) {
             const n = self.cs.journalTail(from, journal_stream_chunk, &ctx, Ctx.push);
             if (!ctx.ok) {
-                log(.warn, "RESYNC diff to {s} truncated at journal seq {d} (send); peer resumes from its watermark", .{ peerName(p), ctx.last });
+                log(.warn, "RESYNC diff to {s} truncated at journal seq {d} (send); peer resumes from its watermark", .{ p.name(), ctx.last });
                 return;
             }
             if (n < journal_stream_chunk) break; // drained
@@ -3150,7 +3448,7 @@ pub const Daemon = struct {
         p.rs_served_valid = true;
         self.pushTo(p, .{ .resync_done = .{ .count = ctx.count, .journal_head = head } });
         if (ctx.count > 0)
-            log(.info, "served RESYNC diff to {s}: {d} entries from journal seq {d}..{d}", .{ peerName(p), ctx.count, wm + 1, head });
+            log(.info, "served RESYNC diff to {s}: {d} entries from journal seq {d}..{d}", .{ p.name(), ctx.count, wm + 1, head });
     }
 
     fn onResyncEntry(self: *Daemon, p: *Peer, m: protocol.ResyncEntry) void {
@@ -3161,8 +3459,8 @@ pub const Daemon = struct {
         // regular checkpoint batch — no fsync per entry).
         if (m.jseq > 0 and m.jseq > p.rs_jseq) {
             p.rs_jseq = m.jseq;
-            if (p.node_id != null and p.rs_jseq % wm_persist_every == 0) {
-                self.cs.setJournalWm(contentset.nodeOrigin(p.node_id.?), p.rs_jseq) catch {};
+            if (p.rs_jseq % wm_persist_every == 0) {
+                self.cs.setJournalWm(p.node_id, p.rs_jseq) catch {};
                 // D35: ack-horizon claims ride the persist points.
                 self.pushTo(p, .{ .wm_echo = .{ .journal_wm = p.rs_jseq } });
             }
@@ -3208,28 +3506,18 @@ pub const Daemon = struct {
         // sender's head was received-and-applied (or idempotently
         // skipped).  Settle the peer watermark at the final point — this
         // is the value the next RESYNC_REQ will advertise.
-        if (p.node_id) |nid| {
-            const settled = @max(p.rs_jseq, done.journal_head);
-            if (settled > 0 and settled > self.cs.journalWm(contentset.nodeOrigin(nid))) {
-                self.cs.setJournalWm(contentset.nodeOrigin(nid), settled) catch {};
-                log(.info, "journal watermark for {s} settled at seq {d}", .{ peerName(p), settled });
-                // D35: tell the server its journal is settled here
-                // through `settled` (its tombstone-GC ack evidence).
-                self.pushTo(p, .{ .wm_echo = .{ .journal_wm = settled } });
-            }
-        }
+        const settled = @max(p.rs_jseq, done.journal_head);
         p.rs_jseq = 0;
-        log(.info, "RESYNC from {s} complete: {d} entries", .{ peerName(p), done.count });
-        if (!self.resynced) {
-            self.resynced = true;
-            if (self.fs_frozen) return; // gap #16: no scan against the wrong fs
-            // Post-join scan: local-only files (never in the group) join
-            // the mesh as fresh local content.
-            const stats = resync.scan(self.alloc, self.cfg.replicated_path, &self.cs, &self.jr, peer_mod.nowMs(), self.scanInflight()) catch return;
-            log(.info, "post-join scan: seen={d} new={d} mod={d} del={d}", .{
-                stats.seen, stats.announced_new, stats.announced_modified, stats.announced_deleted,
-            });
+        log(.info, "RESYNC from {s} complete: {d} entries", .{ p.name(), done.count });
+        if (settled > self.cs.journalWm(p.node_id)) {
+            self.cs.setJournalWm(p.node_id, settled) catch {};
+            log(.info, "journal watermark for {s} settled at seq {d}", .{ p.name(), settled });
+            // D35: tell the server its journal is settled here through
+            // `settled` (its tombstone-GC ack evidence).
+            self.pushTo(p, .{ .wm_echo = .{ .journal_wm = settled } });
         }
+        // Local-only files enter the mesh now, as fresh local content.
+        if (!self.cs.joined) self.joinMesh();
     }
 
     // ---- periodic ----
@@ -3243,6 +3531,71 @@ pub const Daemon = struct {
 
     fn scanInflight(self: *Daemon) resync.InFlight {
         return .{ .ctx = self, .contains = incomingContains };
+    }
+
+    /// Start the TLSA lookups that are due.
+    fn refreshTlsa(self: *Daemon, now: i64) void {
+        const pool = self.pool orelse return;
+        for (self.table.items.items) |m| {
+            if (m.tlsa_in_flight or now < m.tlsa_refresh_ms) continue;
+            pool.submitTarget(.tlsa, m.name, m.port) catch |err| {
+                log(.err, "peer {s}: cannot start TLSA lookup: {s}", .{ m.name, @errorName(err) });
+                m.tlsa_refresh_ms = now + tlsa_unavailable_ms;
+                continue;
+            };
+            m.tlsa_in_flight = true;
+        }
+    }
+
+    /// Give up on connections that did not become ready in time.
+    fn dropLatePeers(self: *Daemon, now: i64) void {
+        var i: usize = 0;
+        while (i < self.peers.items.len) {
+            const p = self.peers.items[i];
+            const late = switch (p.state) {
+                .closed, .ready => false,
+                .connecting, .tls_handshake, .handshake => now >= p.deadline_ms,
+            };
+            if (late and p.state == .connecting) {
+                self.dialFailed(p, now, "timed out");
+            } else if (late) {
+                const stays = p.outbound;
+                self.dropPeer(p, now, "handshake timed out");
+                if (!stays) continue; // slot i has a new occupant
+            }
+            i += 1;
+        }
+    }
+
+    /// One step towards a connection to p's target: resolve the name, or
+    /// connect to the next address.
+    fn dialNext(self: *Daemon, p: *Peer, now: i64) void {
+        const m = p.target.?;
+        // Without a TLSA answer no certificate could be verified.
+        if (p.resolving or m.tlsa == .pending) return;
+        // Mesh dedup is per pair: one ready connection is enough.
+        for (self.peers.items) |q| {
+            if (q.state == .ready and q.member == m) {
+                p.next_retry_ms = now + peer_mod.backoff_max_ms;
+                return;
+            }
+        }
+        if (p.addr_next == p.addrs.len) {
+            const pool = self.pool orelse return;
+            pool.submitTarget(.resolve, m.name, m.port) catch |err| {
+                log(.err, "peer {s}: cannot start name lookup: {s}", .{ m.name, @errorName(err) });
+                p.disconnected(now);
+                return;
+            };
+            p.resolving = true;
+            return;
+        }
+        const fd = p.dial(now) catch |err| {
+            log(.warn, "peer {s}: connect to {f} failed: {s}", .{ m.name, p.addrs.items[p.addr_next - 1], @errorName(err) });
+            p.connectFailed(now);
+            return;
+        };
+        self.stageChange(@intCast(fd), c_event.EVFILT_WRITE, c_event.EV_ADD | c_event.EV_CLEAR, p);
     }
 
     fn timerPass(self: *Daemon) void {
@@ -3268,7 +3621,7 @@ pub const Daemon = struct {
         }
 
         // Journal debounce expiries -> announce.
-        if (self.resynced) {
+        if (self.cs.joined) {
             var works: std.ArrayList(journal.Work) = .empty;
             self.jr.collectReady(now, &works) catch {};
             for (works.items) |*w| self.processWork(w);
@@ -3276,34 +3629,12 @@ pub const Daemon = struct {
             works.deinit(self.alloc);
         }
 
-        // Reconnect due outbound peers.
+        if (self.accept_resume_ms > 0 and now >= self.accept_resume_ms) self.resumeAccept();
+        if (!plaintext) self.refreshTlsa(now);
+        self.dropLatePeers(now);
+
         for (self.peers.items) |p| {
-            if (p.outbound and p.state == .closed and p.addr != null and now >= p.next_retry_ms) {
-                // Mesh dedup is per-PAIR: if we already hold a ready conn
-                // to this node (the pair's surviving direction), stay quiet.
-                if (p.known_id) |kid| {
-                    var have = false;
-                    for (self.peers.items) |q| {
-                        if (q.state == .ready and q.node_id != null and
-                            std.mem.eql(u8, q.node_id.?, kid))
-                        {
-                            have = true;
-                            break;
-                        }
-                    }
-                    if (have) {
-                        if (p.next_retry_ms <= now) // log only at the moment we first suppress
-                            log(.info, "dial to {s} suppressed: ready conn exists", .{kid});
-                        p.next_retry_ms = now + peer_mod.backoff_max_ms;
-                        continue;
-                    }
-                }
-                const fd = p.dial(p.addr.?) catch {
-                    p.disconnected(now);
-                    continue;
-                };
-                self.stageChange(@intCast(fd), c_event.EVFILT_WRITE, c_event.EV_ADD | c_event.EV_CLEAR, p);
-            }
+            if (p.outbound and p.state == .closed and now >= p.next_retry_ms) self.dialNext(p, now);
             // Expired unpaired remote MOVE_FROMs = moved out of tree.
             var expired: std.ArrayList(peer_mod.RemoteMove) = .empty;
             p.sweepRemoteMoves(now, &expired) catch {};
@@ -3318,7 +3649,7 @@ pub const Daemon = struct {
         }
 
         // Rescan floor (ring overflow / unknown-dir events).
-        if (self.need_rescan and now - self.last_rescan_ms >= rescan_cooldown_ms and self.resynced) {
+        if (self.need_rescan and now - self.last_rescan_ms >= rescan_cooldown_ms and self.cs.joined) {
             if (!self.csGate()) {
                 // Gap #16, runtime half: a forced unmount mid-run swapped
                 // the path to the parent fs's mountpoint — the tree LOOKS
@@ -3549,24 +3880,23 @@ pub const Daemon = struct {
             .journal => self.ctlJournal(out),
             .resync => self.ctlResync(out),
             .gc => self.ctlGc(out),
+            .seed => self.ctlSeed(out),
             .conflicts_list => self.ctlConflictsList(out),
             .conflicts_restore => |name| self.ctlConflictsRestore(out, name),
             .conflicts_prune => |filter| self.ctlConflictsPrune(out, filter),
             .metrics => self.ctlMetrics(out),
             .massdelete => self.ctlMassdelete(out, false),
             .massdelete_resume => self.ctlMassdelete(out, true),
-            .unknown => out.appendSlice(self.alloc, "ERR unknown command (status|peers|backlog|journal|resync|gc|metrics|conflicts list|restore <name>|prune [substr]|massdelete [resume])\n") catch {},
+            .unknown => out.appendSlice(self.alloc, "ERR unknown command (status|peers|backlog|journal|resync|gc|seed|metrics|conflicts list|restore <name>|prune [substr]|massdelete [resume])\n") catch {},
         }
     }
 
-    /// SIGHUP runtime reconfig (gap #19).  Reloadable without restart:
-    /// the PSK (re-read from psk_file; applies to NEW handshakes — the
-    /// established conns already authenticated), the peer list (NEW
-    /// addresses get outbound dials; existing conns are untouched — a
-    /// peer REMOVAL needs a restart), and rate_limit (stored for the
-    /// Phase 3 enforcement).  Identity/topology fields (node_id,
-    /// replicated_path, state_dir, listen, primary, tls_*) are NOT
-    /// reloadable: a change logs a warning and keeps the running value.
+    /// SIGHUP runtime reconfig (gap #19).  Reloadable without restart: the
+    /// certificate files (new handshakes use them; a changed CA also drops
+    /// the established connections), the peer list (removing a peer closes
+    /// its connections at once), and the transfer settings.  name,
+    /// replicated_path, state_dir, listen and events_drop are not: a change
+    /// logs a warning and keeps the running value.
     fn reloadConfig(self: *Daemon) void {
         const path = self.cfg_path orelse return;
         const fresh = config.load(path) orelse {
@@ -3574,21 +3904,16 @@ pub const Daemon = struct {
             return;
         };
         const cfg = self.cfg;
-        if (!std.mem.eql(u8, fresh.node_id, cfg.node_id))
-            log(.warn, "SIGHUP: node_id change ({s} -> {s}) requires restart; ignored", .{ cfg.node_id, fresh.node_id });
+        if (!std.ascii.eqlIgnoreCase(fresh.name, cfg.name))
+            log(.warn, "SIGHUP: name change ({s} -> {s}) requires restart; ignored", .{ cfg.name, fresh.name });
         if (!std.mem.eql(u8, fresh.replicated_path, cfg.replicated_path))
             log(.warn, "SIGHUP: replicated_path change ({s} -> {s}) requires restart; ignored", .{ cfg.replicated_path, fresh.replicated_path });
         if (!std.mem.eql(u8, fresh.state_dir, cfg.state_dir))
             log(.warn, "SIGHUP: state_dir change ({s} -> {s}) requires restart; ignored", .{ cfg.state_dir, fresh.state_dir });
         if (!std.mem.eql(u8, fresh.listen, cfg.listen))
             log(.warn, "SIGHUP: listen change ({s} -> {s}) requires restart; ignored", .{ cfg.listen, fresh.listen });
-        if (fresh.primary != cfg.primary)
-            log(.warn, "SIGHUP: primary change requires restart; ignored", .{});
-        if (!std.mem.eql(u8, fresh.tls_cert, cfg.tls_cert) or
-            !std.mem.eql(u8, fresh.tls_key, cfg.tls_key) or
-            !std.mem.eql(u8, fresh.tls_ca, cfg.tls_ca) or
-            fresh.tls_ktls != cfg.tls_ktls)
-            log(.warn, "SIGHUP: tls_* changes require restart; ignored", .{});
+        if (fresh.events_drop != cfg.events_drop)
+            log(.warn, "SIGHUP: events_drop change requires restart; ignored", .{});
         // D36: compared against the RUNTIME value (the startup cfg is
         // never swapped, so repeated SIGHUPs must not be measured against
         // it).  Rates down clamp live buckets at once; rates up free
@@ -3619,62 +3944,47 @@ pub const Daemon = struct {
             self.rdc_min = fresh_rdc_min;
         }
 
-        // PSK re-read (even if psk_file path is unchanged — the CONTENT
-        // may have been rotated).
-        if (fresh.psk_file.len > 0) {
-            if (std.fs.cwd().readFileAlloc(self.alloc, fresh.psk_file, 4096)) |buf| {
-                defer self.alloc.free(buf);
-                const trimmed = std.mem.trim(u8, buf, " \t\r\n");
-                if (trimmed.len == 0) {
-                    log(.err, "SIGHUP: psk_file {s} is empty; keeping current PSK", .{fresh.psk_file});
-                } else if (std.mem.eql(u8, trimmed, self.psk)) {
-                    log(.info, "SIGHUP: PSK unchanged", .{});
-                } else if (self.alloc.dupe(u8, trimmed)) |owned| {
-                    if (self.psk_owned) |old| self.alloc.free(old);
-                    self.psk_owned = owned;
-                    self.psk = owned;
-                    log(.info, "SIGHUP: PSK reloaded (applies to new handshakes)", .{});
-                } else |_| {
-                    log(.err, "SIGHUP: PSK reload allocation failed; keeping current PSK", .{});
-                }
-            } else |err| {
-                log(.err, "SIGHUP: cannot read psk_file {s}: {s}; keeping current PSK", .{ fresh.psk_file, @errorName(err) });
-            }
+        // Re-read even when the paths are unchanged: renewal replaces the
+        // contents.
+        if (!plaintext) {
+            var files = tlsFiles(&fresh);
+            files.name = cfg.name; // a new name needs a restart
+            self.requestTlsLoad(files);
         }
+        self.reloadPeers(&fresh);
+    }
 
-        // New peers get outbound dials; existing conns are untouched.
-        var added: u64 = 0;
-        for (fresh.peers[0..fresh.num_peers]) |peer_text| {
-            const addr = server.parseHostPort(peer_text) catch {
-                log(.warn, "SIGHUP: bad peer address {s}; skipped", .{peer_text});
+    /// Bring the member table in line with the configured peers.  A changed
+    /// port is a removal and an addition: its TLSA records differ too.
+    fn reloadPeers(self: *Daemon, fresh: *const config.Config) void {
+        const now = peer_mod.nowMs();
+        var removed: usize = 0;
+        var added: usize = 0;
+        var i: usize = 0;
+        while (i < self.table.items.items.len) {
+            const m = self.table.items.items[i];
+            const kept = for (fresh.peerList()) |peer| {
+                if (std.ascii.eqlIgnoreCase(peer.name, m.name) and peer.port == m.port) break true;
+            } else false;
+            if (kept) {
+                m.tlsa_refresh_ms = 0; // a reload also refreshes DANE
+                i += 1;
+                continue;
+            }
+            log(.info, "SIGHUP: peer {s}:{d} removed", .{ m.name, m.port });
+            self.removeMember(m, now);
+            removed += 1;
+        }
+        for (fresh.peerList()) |peer| {
+            if (self.table.find(peer.name) != null) continue;
+            self.addMember(peer) catch |err| {
+                log(.err, "SIGHUP: cannot add peer {s}: {s}", .{ peer.name, @errorName(err) });
                 continue;
             };
-            var nbuf: [64]u8 = undefined;
-            const norm = std.fmt.bufPrint(&nbuf, "{f}", .{addr}) catch continue;
-            var known = false;
-            for (self.peers.items) |p| {
-                const pa = p.addr orelse continue;
-                var ebuf: [64]u8 = undefined;
-                const es = std.fmt.bufPrint(&ebuf, "{f}", .{pa}) catch continue;
-                if (std.mem.eql(u8, norm, es)) {
-                    known = true;
-                    break;
-                }
-            }
-            if (known) continue;
-            const p = self.alloc.create(Peer) catch break;
-            p.* = Peer.init(self.alloc);
-            p.outbound = true;
-            p.addr = addr;
-            p.next_retry_ms = 0; // dial on the next timer pass
-            self.peers.append(self.alloc, p) catch {
-                self.alloc.destroy(p);
-                break;
-            };
+            log(.info, "SIGHUP: new peer {s}:{d}", .{ peer.name, peer.port });
             added += 1;
-            log(.info, "SIGHUP: new peer {s} (dialing)", .{norm});
         }
-        log(.info, "SIGHUP: reload done ({d} new peers, {d} configured total)", .{ added, fresh.num_peers });
+        log(.info, "SIGHUP: reload done ({d} new peers, {d} removed, {d} configured total)", .{ added, removed, self.table.items.items.len });
     }
 
     fn ctlStatus(self: *Daemon, out: *std.ArrayList(u8)) void {
@@ -3689,9 +3999,15 @@ pub const Daemon = struct {
         while (iit.next()) |e| {
             if (e.value_ptr.completing) completing += 1;
         }
-        self.ctlPrint(out, "node_id: {s}\n", .{self.cfg.node_id});
-        self.ctlPrint(out, "primary: {}\n", .{self.cfg.primary});
-        self.ctlPrint(out, "resynced: {}\n", .{self.resynced});
+        self.ctlPrint(out, "name: {s}\n", .{self.cfg.name});
+        self.ctlPrint(out, "node_id: {x}\n", .{self.cs.local_origin});
+        self.ctlPrint(out, "version: {s}\n", .{version_text});
+        self.ctlPrint(out, "transport: {s}\n", .{transport});
+        if (!plaintext) {
+            const days = @divFloor(self.tls_ctx.expires_at - std.time.timestamp(), std.time.s_per_day);
+            self.ctlPrint(out, "certificate: expires in {d} days\n", .{days});
+        }
+        self.ctlPrint(out, "joined: {s}\n", .{if (self.cs.joined) "yes" else "no (waiting for a peer's records; first node of a new mesh: brfsctl seed)"});
         self.ctlPrint(out, "tree: {s}\n", .{self.cfg.replicated_path});
         self.ctlPrint(out, "state_dir: {s}\n", .{self.cfg.state_dir});
         self.ctlPrint(out, "records: {d} live, {d} tombstones\n", .{ live, tombs });
@@ -3752,73 +4068,86 @@ pub const Daemon = struct {
         self.comp.mutex.unlock();
 
         self.ctlPrint(out, "# TYPE brfs_records gauge\n", .{});
-        self.ctlPrint(out, "brfs_records{{node=\"{s}\",state=\"live\"}} {d}\n", .{ self.cfg.node_id, live });
-        self.ctlPrint(out, "brfs_records{{node=\"{s}\",state=\"tombstone\"}} {d}\n", .{ self.cfg.node_id, tombs });
+        self.ctlPrint(out, "brfs_records{{node=\"{s}\",state=\"live\"}} {d}\n", .{ self.cfg.name, live });
+        self.ctlPrint(out, "brfs_records{{node=\"{s}\",state=\"tombstone\"}} {d}\n", .{ self.cfg.name, tombs });
         self.ctlPrint(out, "# TYPE brfs_incoming_fetches gauge\n", .{});
-        self.ctlPrint(out, "brfs_incoming_fetches{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, self.incoming.count() });
-        self.ctlPrint(out, "brfs_incoming_completing{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, completing });
+        self.ctlPrint(out, "brfs_incoming_fetches{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.incoming.count() });
+        self.ctlPrint(out, "brfs_incoming_completing{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, completing });
         self.ctlPrint(out, "# TYPE brfs_journal_pending gauge\n", .{});
-        self.ctlPrint(out, "brfs_journal_pending{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, self.jr.pendingCount() });
+        self.ctlPrint(out, "brfs_journal_pending{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.jr.pendingCount() });
         self.ctlPrint(out, "# TYPE brfs_completion_queue gauge\n", .{});
-        self.ctlPrint(out, "brfs_completion_queue{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, comp_jobs });
+        self.ctlPrint(out, "brfs_completion_queue{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, comp_jobs });
         self.ctlPrint(out, "# TYPE brfs_peers gauge\n", .{});
-        self.ctlPrint(out, "brfs_peers{{node=\"{s}\",state=\"ready\"}} {d}\n", .{ self.cfg.node_id, peers_ready });
-        self.ctlPrint(out, "brfs_peers{{node=\"{s}\",state=\"total\"}} {d}\n", .{ self.cfg.node_id, self.peers.items.len });
+        self.ctlPrint(out, "brfs_peers{{node=\"{s}\",state=\"ready\"}} {d}\n", .{ self.cfg.name, peers_ready });
+        self.ctlPrint(out, "brfs_peers{{node=\"{s}\",state=\"total\"}} {d}\n", .{ self.cfg.name, self.peers.items.len });
         self.ctlPrint(out, "# TYPE brfs_massdelete_latched gauge\n", .{});
-        self.ctlPrint(out, "brfs_massdelete_latched{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, @intFromBool(self.guard.latched) });
+        self.ctlPrint(out, "brfs_massdelete_latched{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, @intFromBool(self.guard.latched) });
         self.ctlPrint(out, "# TYPE brfs_fs_frozen gauge\n", .{});
-        self.ctlPrint(out, "brfs_fs_frozen{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, @intFromBool(self.fs_frozen) });
+        self.ctlPrint(out, "brfs_fs_frozen{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, @intFromBool(self.fs_frozen) });
         self.ctlPrint(out, "# TYPE brfs_journal_seq counter\n", .{});
-        self.ctlPrint(out, "brfs_journal_seq{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, self.cs.journalHead() });
+        self.ctlPrint(out, "brfs_journal_seq{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.cs.journalHead() });
         self.ctlPrint(out, "# TYPE brfs_journal_entries gauge\n", .{});
         if (self.csGate())
-            self.ctlPrint(out, "brfs_journal_entries{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, self.cs.journalCount() });
+            self.ctlPrint(out, "brfs_journal_entries{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.cs.journalCount() });
         // Phase 3b: per-peer applied journal watermark (drives the RESYNC
         // diff; a peer stuck low while our head climbs is a sick pull).
         self.ctlPrint(out, "# TYPE brfs_journal_wm gauge\n", .{});
-        for (self.peers.items) |q| {
-            if (q.node_id) |nid|
-                self.ctlPrint(out, "brfs_journal_wm{{node=\"{s}\",peer=\"{s}\"}} {d}\n", .{
-                    self.cfg.node_id,
-                    nid,
-                    self.cs.journalWm(contentset.nodeOrigin(nid)),
-                });
+        for (self.table.items.items) |m| {
+            if (m.id == 0) continue;
+            self.ctlPrint(out, "brfs_journal_wm{{node=\"{s}\",peer=\"{s}\"}} {d}\n", .{ self.cfg.name, m.name, self.cs.journalWm(m.id) });
         }
-        self.ctlPrint(out, "# TYPE brfs_resynced gauge\n", .{});
-        self.ctlPrint(out, "brfs_resynced{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, @intFromBool(self.resynced) });
+        self.ctlPrint(out, "# TYPE brfs_joined gauge\n", .{});
+        self.ctlPrint(out, "brfs_joined{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, @intFromBool(self.cs.joined) });
+        if (!plaintext) {
+            self.ctlPrint(out, "# TYPE brfs_certificate_expiry_seconds gauge\n", .{});
+            self.ctlPrint(out, "brfs_certificate_expiry_seconds{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.tls_ctx.expires_at });
+        }
         self.ctlPrint(out, "# TYPE brfs_ring_seq gauge\n", .{});
-        self.ctlPrint(out, "brfs_ring_seq{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, self.cs.ring_seq });
+        self.ctlPrint(out, "brfs_ring_seq{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.cs.ring_seq });
 
         self.ctlPrint(out, "# TYPE brfs_member_ack_wm gauge\n", .{});
-        for (&self.member_claims) |*s| {
-            if (!s.used) continue;
-            self.ctlPrint(out, "brfs_member_ack_wm{{node=\"{s}\",member=\"{x}\"}} {d}\n", .{ self.cfg.node_id, s.node_hash, s.wm });
+        for (self.table.items.items) |m| {
+            const claim = m.claim orelse continue;
+            self.ctlPrint(out, "brfs_member_ack_wm{{node=\"{s}\",member=\"{s}\"}} {d}\n", .{ self.cfg.name, m.name, claim });
         }
 
         // D36: egress shaping — the configured per-conn limit and each
         // conn's current credit balance (a conn pinned at 0 with wbuf
         // depth is rate-limited, not stalled).
         self.ctlPrint(out, "# TYPE brfs_rate_limit_bytes_per_second gauge\n", .{});
-        self.ctlPrint(out, "brfs_rate_limit_bytes_per_second{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, self.rate_limit });
+        self.ctlPrint(out, "brfs_rate_limit_bytes_per_second{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.rate_limit });
         self.ctlPrint(out, "# TYPE brfs_rate_tokens gauge\n", .{});
         for (self.peers.items) |q| {
-            if (q.node_id) |nid|
-                self.ctlPrint(out, "brfs_rate_tokens{{node=\"{s}\",peer=\"{s}\"}} {d}\n", .{ self.cfg.node_id, nid, q.rl_tokens });
+            if (q.state == .ready)
+                self.ctlPrint(out, "brfs_rate_tokens{{node=\"{s}\",peer=\"{s}\"}} {d}\n", .{ self.cfg.name, q.name(), q.rl_tokens });
         }
 
         // D37: replication efficiency — bytes landed via verified local
         // chunk copies vs literal network pulls; index state.
         self.ctlPrint(out, "# TYPE brfs_rdc_copy_bytes counter\n", .{});
-        self.ctlPrint(out, "brfs_rdc_copy_bytes{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, self.rdc_copy_bytes });
+        self.ctlPrint(out, "brfs_rdc_copy_bytes{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.rdc_copy_bytes });
         self.ctlPrint(out, "# TYPE brfs_rdc_literal_bytes counter\n", .{});
-        self.ctlPrint(out, "brfs_rdc_literal_bytes{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, self.rdc_lit_bytes });
+        self.ctlPrint(out, "brfs_rdc_literal_bytes{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.rdc_lit_bytes });
         self.ctlPrint(out, "# TYPE brfs_rdc_manifests_served counter\n", .{});
-        self.ctlPrint(out, "brfs_rdc_manifests_served{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, self.rdc_manifests_served });
+        self.ctlPrint(out, "brfs_rdc_manifests_served{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.rdc_manifests_served });
         self.ctlPrint(out, "# TYPE brfs_rdc_index_chunks gauge\n", .{});
         if (self.rdc_index) |*ix|
-            self.ctlPrint(out, "brfs_rdc_index_chunks{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, ix.chunkCount() });
+            self.ctlPrint(out, "brfs_rdc_index_chunks{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, ix.chunkCount() });
         self.ctlPrint(out, "# TYPE brfs_rdc_index_readonly gauge\n", .{});
-        self.ctlPrint(out, "brfs_rdc_index_readonly{{node=\"{s}\"}} {d}\n", .{ self.cfg.node_id, @intFromBool(self.rdc_index_ro) });
+        self.ctlPrint(out, "brfs_rdc_index_readonly{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, @intFromBool(self.rdc_index_ro) });
+    }
+
+    /// `brfsctl seed`: start a new mesh from this node's tree.
+    fn ctlSeed(self: *Daemon, out: *std.ArrayList(u8)) void {
+        if (self.cs.joined)
+            return self.ctlPrint(out, "ERR this node has already joined a mesh\n", .{});
+        if (!self.csGate() or self.fs_frozen)
+            return self.ctlPrint(out, "ERR the watched filesystem is not mounted (see log)\n", .{});
+        log(.info, "seeding: the local tree becomes the mesh's content", .{});
+        self.joinMesh();
+        if (!self.cs.joined)
+            return self.ctlPrint(out, "ERR cannot record the change (see log)\n", .{});
+        self.ctlPrint(out, "seeded: this node's files are now announced to the mesh\n", .{});
     }
 
     fn ctlMassdelete(self: *Daemon, out: *std.ArrayList(u8), do_resume: bool) void {
@@ -3838,33 +4167,30 @@ pub const Daemon = struct {
         self.ctlPrint(out, "mass-delete guard released ({s}); rescan scheduled\n", .{if (was) "was latched" else "was not latched"});
     }
 
-    /// The member's latest ack-horizon claim for our journal (D35), if
-    /// it ever claimed.  `brfsctl peers` shows it as the claim= column.
-    fn memberClaim(self: *const Daemon, node_id: []const u8) ?u64 {
-        const h = contentset.nodeOrigin(node_id);
-        for (&self.member_claims) |*s| {
-            if (s.used and s.node_hash == h) return s.wm;
-        }
-        return null;
-    }
-
     fn ctlPeers(self: *Daemon, out: *std.ArrayList(u8)) void {
         for (self.peers.items) |p| {
             var abuf: [64]u8 = undefined;
-            const addr_s = if (p.addr) |a| std.fmt.bufPrint(&abuf, "{f}", .{a}) catch "?" else "-";
-            var cbuf: [24]u8 = undefined;
-            // D35 ack-horizon claim this member last made about us.
-            const claim_s: []const u8 = if (p.node_id != null and self.memberClaim(p.node_id.?) != null)
-                std.fmt.bufPrint(&cbuf, "{d}", .{self.memberClaim(p.node_id.?).?}) catch "?"
+            const addr_s: []const u8 = if (p.outbound and p.addr_next > 0)
+                std.fmt.bufPrint(&abuf, "{f}", .{p.addrs.items[p.addr_next - 1]}) catch "?"
             else
                 "-";
-            self.ctlPrint(out, "{s}\t{s}\t{s}\t{s}\twbuf={d}\tclaim={s}\n", .{
-                p.node_id orelse "?",
+            // D35 ack-horizon claim this member last made about us.
+            var cbuf: [24]u8 = undefined;
+            const claim: ?u64 = if (p.member) |m| m.claim else null;
+            const claim_s: []const u8 = if (claim) |wm| std.fmt.bufPrint(&cbuf, "{d}", .{wm}) catch "?" else "-";
+            const trust_s: []const u8 = if (plaintext) "none" else blk: {
+                const tc = p.tls_conn orelse break :blk "-";
+                break :blk if (tc.member == null) "-" else @tagName(tc.trust);
+            };
+            self.ctlPrint(out, "{s}\t{s}\t{s}\t{s}\twbuf={d}\tclaim={s}\tid={x}\ttrust={s}\n", .{
+                p.name(),
                 @tagName(p.state),
                 if (p.outbound) "outbound" else "inbound",
                 addr_s,
                 p.wbuf.items.len,
                 claim_s,
+                p.node_id,
+                trust_s,
             });
         }
     }
@@ -3983,11 +4309,301 @@ pub const Daemon = struct {
     }
 };
 
-fn peerName(p: *Peer) []const u8 {
-    return p.node_id orelse "?";
+// ---- tests ----
+
+const testing = std.testing;
+const testpki = @import("testpki.zig");
+
+/// A daemon without kernel module, DNS and worker threads, stepped by the
+/// test.  Its memory comes from an arena, because a Daemon lives as long as
+/// its process.
+const TestNode = struct {
+    arena: std.heap.ArenaAllocator,
+    tmp: std.testing.TmpDir,
+    cfg: config.Config,
+    d: Daemon,
+
+    fn create(pki: *testpki.Dir, name: []const u8, peers: []const []const u8) !*TestNode {
+        const self = try std.heap.page_allocator.create(TestNode);
+        self.arena = .init(std.heap.page_allocator);
+        const a = self.arena.allocator();
+        self.tmp = std.testing.tmpDir(.{});
+        try self.tmp.dir.makeDir("tree");
+        try self.tmp.dir.makeDir("state");
+        const base = try self.tmp.dir.realpathAlloc(a, ".");
+        self.cfg = .{
+            .name = name,
+            .replicated_path = try std.fmt.allocPrint(a, "{s}/tree", .{base}),
+            .state_dir = try std.fmt.allocPrint(a, "{s}/state", .{base}),
+        };
+        if (!plaintext) {
+            try pki.makeLeaf(name, .{ .san = try std.fmt.allocPrint(a, "DNS:{s}", .{name}) });
+            self.cfg.tls_cert = try a.dupeZ(u8, try pkiPath(pki, a, name, "pem"));
+            self.cfg.tls_key = try a.dupeZ(u8, try pkiPath(pki, a, name, "key"));
+            self.cfg.tls_ca = try a.dupeZ(u8, try pkiPath(pki, a, "ca", "pem"));
+            self.cfg.tls_ktls = false; // both ends share this host
+        }
+        const wake = try posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        self.d = try Daemon.init(a, &self.cfg, -1, wake[0], wake[1]);
+        const d = &self.d;
+        d.comp.inst = &d.inst;
+        d.kq = kqueue();
+        d.last_repush_ms = peer_mod.nowMs(); // there is no device to talk to
+        d.tree_fsid = try installer.fsidOf(self.cfg.replicated_path);
+        const st = try installer.statPath(self.cfg.replicated_path);
+        try d.cs.indexRoot(d.tree_fsid, @intCast(st.ino));
+        d.listen_fd = try server.listen(try server.parseHostPort("127.0.0.1:0"));
+        d.stageChange(@intCast(d.listen_fd), c_event.EVFILT_READ, c_event.EV_ADD | c_event.EV_CLEAR, null);
+        d.stageChange(@intCast(d.wake_rd), c_event.EVFILT_READ, c_event.EV_ADD | c_event.EV_CLEAR, null);
+        for (peers) |p| try d.addMember(.{ .name = p, .port = 1 });
+        return self;
+    }
+
+    fn pkiPath(pki: *testpki.Dir, a: Allocator, name: []const u8, ext: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/{s}.{s}", .{ pki.path, name, ext });
+    }
+
+    fn destroy(self: *TestNode) void {
+        const d = &self.d;
+        for (d.peers.items) |p| p.deinit();
+        d.reapDead();
+        if (!plaintext) d.tls_ctx.deinit();
+        for ([_]posix.fd_t{ d.kq, d.listen_fd, d.comp.kick_rd, d.comp.kick_wr }) |fd| posix.close(fd);
+        d.cs.close();
+        self.tmp.cleanup();
+        self.arena.deinit();
+        std.heap.page_allocator.destroy(self);
+    }
+
+    fn address(self: *TestNode) !std.net.Address {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        var len: posix.socklen_t = addr.getOsSockLen();
+        try posix.getsockname(self.d.listen_fd, &addr.any, &len);
+        return addr;
+    }
+
+    /// Stand in for DNS: `other` has no TLSA records and this address.
+    fn wire(self: *TestNode, other: *TestNode) !void {
+        const m = self.d.table.find(other.cfg.name).?;
+        m.tlsa = .none;
+        m.tlsa_refresh_ms = std.math.maxInt(i64);
+        for (self.d.peers.items) |p| {
+            if (p.target != m or p.state != .closed) continue;
+            p.addrs.items[0] = try other.address();
+            p.addrs.len = 1;
+            p.addr_next = 0;
+            p.next_retry_ms = 0;
+        }
+    }
+
+    fn ready(self: *TestNode) usize {
+        var n: usize = 0;
+        for (self.d.peers.items) |p| n += @intFromBool(p.state == .ready);
+        return n;
+    }
+
+    /// Plain TCP connection to this node.
+    fn connect(self: *TestNode) !posix.fd_t {
+        const addr = try self.address();
+        const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        errdefer posix.close(fd);
+        try posix.connect(fd, &addr.any, addr.getOsSockLen());
+        return fd;
+    }
+};
+
+/// Step the nodes until nothing has happened for a while.
+fn settle(nodes: []const *TestNode, ms: i64) void {
+    const end = peer_mod.nowMs() + ms;
+    while (peer_mod.nowMs() < end) {
+        for (nodes) |n| n.d.loopOnce(2);
+    }
 }
 
-// ---- tests ----
+fn linkedPair(pki: *testpki.Dir) ![2]*TestNode {
+    const a = try TestNode.create(pki, "node-a", &.{"node-b"});
+    errdefer a.destroy();
+    const b = try TestNode.create(pki, "node-b", &.{"node-a"});
+    errdefer b.destroy();
+    try a.wire(b);
+    try b.wire(a);
+    settle(&.{ a, b }, 300);
+    // Both dialed; one connection per pair survives.
+    try testing.expectEqual(@as(usize, 1), a.ready());
+    try testing.expectEqual(@as(usize, 1), b.ready());
+    return .{ a, b };
+}
+
+test "blank nodes wait for a seeded one, then share its tree" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    try a.tmp.dir.makePath("tree/from-a");
+    try b.tmp.dir.makePath("tree/from-b");
+    settle(&.{ a, b }, 100);
+    try testing.expect(!a.d.cs.joined and !b.d.cs.joined);
+    try testing.expectEqual(@as(usize, 0), a.d.cs.map.count());
+
+    var out: std.ArrayList(u8) = .empty;
+    a.d.handleCtl("seed\n", &out);
+    try testing.expect(std.mem.startsWith(u8, out.items, "seeded"));
+    settle(&.{ a, b }, 800); // two journal debounce periods
+    try testing.expect(a.d.cs.joined and b.d.cs.joined);
+    try b.tmp.dir.access("tree/from-a", .{});
+    try a.tmp.dir.access("tree/from-b", .{});
+
+    out.clearRetainingCapacity();
+    a.d.handleCtl("seed\n", &out);
+    try testing.expect(std.mem.startsWith(u8, out.items, "ERR"));
+}
+
+test "a removed peer is cut off, and a re-added one holds tombstones back" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const d = &a.d;
+
+    // A fetch from node-b has no other source, so it ends with node-b.
+    const from_b = for (d.peers.items) |p| {
+        if (p.state == .ready) break p;
+    } else unreachable;
+    const rec = contentset.Record{ .ver = .{ .origin = 9, .seq = 1 }, .journal_seq = 5 };
+    d.startFetch(from_b, "f", rec.ver, 10, @splat(1), 0o644, 0, 0);
+    try testing.expectEqual(@as(usize, 1), d.incoming.count());
+    d.table.find("node-b").?.claim = 7;
+    try testing.expect(Daemon.ackCovers(d, rec));
+
+    var fresh = config.Config{};
+    fresh.peers[0] = .{ .name = "node-c", .port = 1 };
+    fresh.num_peers = 1;
+    d.reloadPeers(&fresh);
+    try testing.expectEqual(@as(usize, 0), a.ready());
+    try testing.expectEqual(@as(usize, 0), d.incoming.count());
+    try testing.expectEqual(@as(?*members.Member, null), d.table.find("node-b"));
+    try testing.expect(!Daemon.ackCovers(d, rec)); // node-c has not claimed
+    d.table.find("node-c").?.tlsa_refresh_ms = std.math.maxInt(i64);
+
+    // node-b still knows node-a and keeps dialing, in vain.
+    try b.wire(a);
+    settle(&.{ a, b }, 200);
+    try testing.expectEqual(@as(usize, 0), a.ready());
+
+    fresh.peers[0] = .{ .name = "node-b", .port = 1 };
+    d.reloadPeers(&fresh);
+    try testing.expect(!Daemon.ackCovers(d, rec));
+    try a.wire(b);
+    settle(&.{ a, b }, 300);
+    try testing.expectEqual(@as(usize, 1), a.ready());
+}
+
+test "certificates are replaced on reload only when the new ones are good" {
+    if (plaintext) return error.SkipZigTest;
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const d = &a.d;
+    const pool = try offload.Pool.create(testing.allocator, d.comp.wake_wr);
+    defer pool.destroy();
+    d.pool = pool;
+    defer d.pool = null;
+    const old = d.tls_ctx.ctx;
+
+    var files = Daemon.tlsFiles(&a.cfg);
+    files.cert = b.cfg.tls_cert;
+    d.requestTlsLoad(files); // not this node's key
+    settle(&.{ a, b }, 100);
+    try testing.expect(d.tls_ctx.ctx == old);
+
+    try pki.makeLeaf("node-a", .{ .san = "DNS:node-a" });
+    d.requestTlsLoad(Daemon.tlsFiles(&a.cfg));
+    settle(&.{ a, b }, 100);
+    try testing.expect(d.tls_ctx.ctx != old);
+    try testing.expectEqual(@as(usize, 1), a.ready()); // undisturbed
+
+    // Without the old CA, node-b is no longer trusted.
+    try pki.makeCa("ca2");
+    try pki.concat("ca.pem", &.{"ca2.pem"});
+    d.requestTlsLoad(Daemon.tlsFiles(&a.cfg));
+    d.requestTlsLoad(Daemon.tlsFiles(&a.cfg)); // queued behind the first
+    settle(&.{ a, b }, 100);
+    try testing.expectEqual(@as(usize, 0), a.ready());
+    try testing.expect(!d.tls_loading and d.tls_load_next == null);
+    try a.wire(b);
+    try b.wire(a);
+    settle(&.{ a, b }, 200);
+    try testing.expectEqual(@as(usize, 0), a.ready());
+}
+
+test "a stranger gets no HELLO, a deadline and a limited number of slots" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a = try TestNode.create(&pki, "node-a", &.{"node-b"});
+    defer a.destroy();
+    a.d.table.items.items[0].tlsa_refresh_ms = std.math.maxInt(i64);
+
+    // An unencrypted HELLO, or in a plaintext build one of another version.
+    {
+        const fd = try a.connect();
+        defer posix.close(fd);
+        const frame = try protocol.encode(testing.allocator, .{ .hello = .{
+            .proto = protocol.protocol_version + @intFromBool(plaintext),
+            .node_id = 1,
+            .name = "node-b",
+        } });
+        defer testing.allocator.free(frame);
+        _ = try posix.write(fd, frame);
+        settle(&.{a}, 50);
+        try testing.expectEqual(@as(usize, 0), a.d.unauthenticatedCount());
+        var buf: [512]u8 = undefined;
+        const n = posix.read(fd, &buf) catch 0;
+        if (!plaintext) try testing.expect(std.mem.indexOf(u8, buf[0..n], "node-a") == null);
+    }
+
+    var fds: [max_unauthenticated + 4]posix.fd_t = undefined;
+    for (&fds) |*fd| {
+        fd.* = try a.connect();
+        a.d.loopOnce(2);
+    }
+    defer for (fds) |fd| posix.close(fd);
+    settle(&.{a}, 50);
+    try testing.expectEqual(max_unauthenticated, a.d.unauthenticatedCount());
+
+    const late = peer_mod.nowMs() + peer_mod.auth_timeout_ms;
+    a.d.dropLatePeers(late - 5_000);
+    try testing.expectEqual(max_unauthenticated, a.d.unauthenticatedCount());
+    a.d.dropLatePeers(late);
+    try testing.expectEqual(@as(usize, 0), a.d.unauthenticatedCount());
+}
+
+test "a failed TLSA refresh keeps the earlier answer" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a = try TestNode.create(&pki, "node-a", &.{"node-b"});
+    defer a.destroy();
+    const m = a.d.table.items.items[0];
+    m.tlsa = .pending;
+    const target = offload.Target{ .name = m.name, .port = m.port };
+    const Case = struct { answer: members.Tlsa, want: std.meta.Tag(members.Tlsa), wait_ms: i64 };
+    for ([_]Case{
+        .{ .answer = .unavailable, .want = .unavailable, .wait_ms = tlsa_unavailable_ms },
+        .{ .answer = .{ .records = .{} }, .want = .records, .wait_ms = tlsa_ttl_min_ms },
+        .{ .answer = .unavailable, .want = .records, .wait_ms = tlsa_unavailable_ms },
+        .{ .answer = .none, .want = .none, .wait_ms = tlsa_none_ms },
+        .{ .answer = .unavailable, .want = .none, .wait_ms = tlsa_unavailable_ms },
+    }) |case| {
+        m.tlsa_in_flight = true;
+        var answer = offload.TlsaAnswer{ .tlsa = case.answer };
+        a.d.onTlsa(target, &answer, 1000);
+        try testing.expectEqual(case.want, std.meta.activeTag(m.tlsa));
+        try testing.expectEqual(1000 + case.wait_ms, m.tlsa_refresh_ms);
+    }
+}
 
 test "incoming tried-list dedups and bounds source fallbacks" {
     const t = std.testing;
@@ -4000,18 +4616,16 @@ test "incoming tried-list dedups and bounds source fallbacks" {
         .mtime_nsec = 0,
         .deadline_ms = 0,
     };
-    try t.expect(!inc.wasTried("node-a"));
-    inc.markTried("node-a");
-    try t.expect(inc.wasTried("node-a"));
-    try t.expect(!inc.wasTried("node-b"));
-    inc.markTried("node-a"); // no duplicate growth
+    try t.expect(!inc.wasTried(100));
+    try t.expectEqual(@as(u64, 0), inc.source());
+    inc.markTried(100);
+    try t.expect(inc.wasTried(100));
+    try t.expect(!inc.wasTried(200));
+    inc.markTried(100); // no duplicate growth
     try t.expectEqual(@as(u8, 1), inc.tried_n);
+    inc.markTried(200);
+    try t.expectEqual(@as(u64, 200), inc.source());
     // Bounded: never grows past max_peers.
-    var i: usize = 0;
-    while (i < config.max_peers + 4) : (i += 1) {
-        var buf: [24]u8 = undefined;
-        const nid = std.fmt.bufPrint(&buf, "n{d}", .{i}) catch unreachable;
-        inc.markTried(nid);
-    }
+    for (0..config.max_peers + 4) |i| inc.markTried(i + 1);
     try t.expectEqual(@as(u8, config.max_peers), inc.tried_n);
 }

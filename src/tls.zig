@@ -1,50 +1,40 @@
-//! OpenSSL TLS wrapper for brfsd peer transport.
+//! Mutual TLS for the peer transport.
 //!
-//! Provides non-blocking TLS handshake, read and write over kqueue-driven
-//! sockets. When KTLS is available (FreeBSD KERN_TLS and OpenSSL 3.x with
-//! SSL_OP_ENABLE_KTLS), the kernel handles symmetric crypto after the
-//! handshake while the framed byte stream stays on plain nonblocking
-//! kqueue sockets.
+//! Non-blocking TLS 1.3 over kqueue-driven sockets.  With kernel TLS the
+//! kernel does the symmetric crypto after the handshake; SSL_read must still
+//! be used, because the kernel returns control records next to data.
 //!
-//! Peer verification uses the shared dane module's OpenSSL backend when a
-//! connection supplies TLSA records and reference identifiers; otherwise
-//! the connection verifies the chain against the context's CA trust store.
-//!
-//! mTLS: both server and client contexts present certificates for mutual
-//! authentication. The PSK-based HELLO handshake still runs over the TLS
-//! channel (defense in depth: TLS proves identity and encrypts; PSK proves
-//! cluster membership).
+//! Both ends present a certificate, and both directions are verified the
+//! same way, inside the handshake: the certificate must name exactly one
+//! configured member (the dialed one, when dialing), and it must verify
+//! against that member's TLSA records or, when there is no usable record,
+//! against the CA store.  Usable records that do not match refuse the peer.
+//! A certificate that is merely signed by the CA is not enough, since the CA
+//! also signs unrelated services.
 
 const std = @import("std");
 const posix = std.posix;
+const Allocator = std.mem.Allocator;
 const dane = @import("dane");
 const dane_openssl = @import("dane-openssl");
+const members = @import("members.zig");
+const Member = members.Member;
 
 const c = @cImport({
     @cInclude("openssl/ssl.h");
     @cInclude("openssl/err.h");
     @cInclude("openssl/x509.h");
+    @cInclude("openssl/x509v3.h");
 });
 
-/// SSL_OP_ENABLE_KTLS: enables kernel TLS offload on FreeBSD.
-/// After handshake, OpenSSL hands session keys to the kernel via
-/// TCP_TXTLS_ENABLE/TCP_RXTLS_ENABLE.  Symmetric crypto moves to
-/// the kernel and SSL_read/SSL_write become thin wrappers over
-/// read/write on the socket.  Silently ignored if unsupported.
-const SSL_OP_ENABLE_KTLS: c_ulong = 0x8;
+// The header's SSL_OP_BIT macro does not translate.
+const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
+const SSL_OP_NO_TICKET: u64 = 1 << 14;
 
-/// Non-blocking event-loop modes.  Without PARTIAL_WRITE an SSL_write
-/// that hits backpressure returns WANT_* with an internal pending state
-/// pointing at the CALLER's buffer, and the retry must pass the identical
-/// pointer — the peer wbuf is an ArrayList that reallocs on append, so a
-/// frame queued between attempts moved the pointer and corrupted the TLS
-/// record stream (bad record MAC -> mutual conn drop).  Rig-proven
-/// 2026-08-29: TLS bursts through delayed links (dummynet/ng_pipe)
-/// flapped every 30s while plain TCP was healthy.  PARTIAL_WRITE makes
-/// SSL_write consume-and-report like write(2); MOVING_WRITE_BUFFER makes
-/// retries safe after a realloc.
-const SSL_MODE_ENABLE_PARTIAL_WRITE: c_ulong = 0x1;
-const SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER: c_ulong = 0x2;
+/// Longest certificate chain a peer may send.
+const max_chain = 10;
+
+const name_flags = c.X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | c.X509_CHECK_FLAG_NO_WILDCARDS;
 
 /// Result of a non-blocking TLS handshake attempt.
 pub const HandshakeResult = enum {
@@ -65,77 +55,90 @@ pub const TlsError = error{
     CertLoadFailed,
     KeyLoadFailed,
     KeyMismatch,
+    CaLoadFailed,
+    OwnCertUsage,
+    OwnCertExpired,
+    OwnCertName,
     HandshakeFailed,
     CertRejected,
-    TlsaLookupFailed,
     ReadFailed,
     WriteFailed,
     ConnectionClosed,
-    OutOfMemory,
 };
 
-// ============================================================================
-// TlsContext: shared across all peer connections, created once at startup
-// ============================================================================
+/// What to tell the operator when loading the node's certificate fails.
+pub fn explain(err: TlsError) []const u8 {
+    return switch (err) {
+        error.CertLoadFailed => "cannot read tls_cert",
+        error.KeyLoadFailed => "cannot read tls_key",
+        error.KeyMismatch => "tls_key does not belong to tls_cert",
+        error.CaLoadFailed => "cannot load tls_ca (or the system trust store, when tls_ca is not set)",
+        error.OwnCertUsage => "tls_cert must allow both serverAuth and clientAuth, with no nsCertType restriction",
+        error.OwnCertExpired => "tls_cert is expired or not yet valid",
+        error.OwnCertName => "tls_cert has no DNS name equal to 'name'",
+        else => @errorName(err),
+    };
+}
 
+/// PEM files of one node.  `ca` may be empty: use the system trust store.
+pub const Files = struct {
+    name: []const u8,
+    cert: [:0]const u8,
+    key: [:0]const u8,
+    ca: [:0]const u8 = "",
+    ktls: bool = true,
+};
+
+/// Shared by all connections in both directions.  Connections hold their own
+/// reference, so a context can be replaced while they live.
 pub const TlsContext = struct {
     ctx: *c.SSL_CTX,
+    /// Wall-clock second at which the node's certificate expires.
+    expires_at: i64,
+    /// SHA-256 of the CA file, to notice when a reload changes who is
+    /// trusted.  Zero for the system trust store.
+    ca_digest: [32]u8,
 
-    /// Initialize a TLS context for both server (accepting) and client
-    /// (dialing) roles. Uses TLS_method() which supports both directions.
-    ///
-    /// cert_path / key_path: PEM-encoded node certificate and private key.
-    /// ca_path: optional fallback trust anchor file. When null the system
-    ///          trust store is loaded; an empty store fails closed for PKIX.
-    pub fn init(
-        cert_path: [*:0]const u8,
-        key_path: [*:0]const u8,
-        ca_path: ?[*:0]const u8,
-        enable_ktls: bool,
-    ) TlsError!TlsContext {
-        const method = c.TLS_method() orelse return TlsError.InitFailed;
-        const ctx = c.SSL_CTX_new(method) orelse return TlsError.InitFailed;
+    /// Load the files and check that this certificate can serve this node.
+    pub fn init(files: Files) TlsError!TlsContext {
+        c.ERR_clear_error();
+        defer c.ERR_clear_error();
+        const ctx = c.SSL_CTX_new(c.TLS_method()) orelse return error.InitFailed;
         errdefer c.SSL_CTX_free(ctx);
 
-        // Load node certificate (full chain if available)
-        if (c.SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1)
-            return TlsError.CertLoadFailed;
-
-        // Load private key
-        if (c.SSL_CTX_use_PrivateKey_file(ctx, key_path, c.SSL_FILETYPE_PEM) != 1)
-            return TlsError.KeyLoadFailed;
-
-        // Verify key matches cert
-        if (c.SSL_CTX_check_private_key(ctx) != 1)
-            return TlsError.KeyMismatch;
-
-        // Fallback trust store for PKIX verification and PKIX TLSA usages.
-        if (ca_path) |cap| {
-            if (c.SSL_CTX_load_verify_locations(ctx, cap, null) != 1)
-                return TlsError.CertLoadFailed;
-        } else {
-            dane_openssl.pkixFallbackContext(@ptrCast(ctx)) catch {};
+        if (c.SSL_CTX_use_certificate_chain_file(ctx, files.cert.ptr) != 1) return error.CertLoadFailed;
+        if (c.SSL_CTX_use_PrivateKey_file(ctx, files.key.ptr, c.SSL_FILETYPE_PEM) != 1) {
+            // Loading a key also compares it with the certificate.
+            const mismatch = c.ERR_GET_REASON(c.ERR_peek_last_error()) == c.X509_R_KEY_VALUES_MISMATCH;
+            return if (mismatch) error.KeyMismatch else error.KeyLoadFailed;
         }
+        if (c.SSL_CTX_check_private_key(ctx) != 1) return error.KeyMismatch;
+        var ca_digest = [_]u8{0} ** 32;
+        if (files.ca.len > 0) {
+            ca_digest = digestFile(files.ca) catch return error.CaLoadFailed;
+            if (c.SSL_CTX_load_verify_locations(ctx, files.ca.ptr, null) != 1) return error.CaLoadFailed;
+        } else {
+            dane_openssl.pkixFallbackContext(@ptrCast(ctx)) catch return error.CaLoadFailed;
+        }
+        const expires_at = try checkOwnCertificate(ctx, files.name);
 
-        c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
-        dane_openssl.enableContext(@ptrCast(ctx)) catch return TlsError.InitFailed;
+        if (c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION) != 1) return error.InitFailed;
+        c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+        c.SSL_CTX_set_cert_verify_callback(ctx, verifyCallback, null);
+        dane_openssl.enableContext(@ptrCast(ctx)) catch return error.InitFailed;
 
-        // Session ID context (required with SSL_VERIFY_PEER active)
-        const sid_ctx = "brfsd";
-        _ = c.SSL_CTX_set_session_id_context(ctx, sid_ctx, sid_ctx.len);
+        // No resumption: a resumed session skips certificate verification.
+        _ = c.SSL_CTX_set_session_cache_mode(ctx, c.SSL_SESS_CACHE_OFF);
+        if (c.SSL_CTX_set_num_tickets(ctx, 0) != 1) return error.InitFailed;
+        var options: u64 = SSL_OP_NO_TICKET;
 
-        // TLS 1.3 minimum (strongest available; supported by our rig)
-        _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
+        _ = c.SSL_CTX_set_mode(ctx, c.SSL_MODE_ENABLE_PARTIAL_WRITE);
+        // A request: OpenSSL silently stays in userland when the kernel or
+        // the cipher does not support it.  See TlsConn.ktls().
+        if (files.ktls) options |= SSL_OP_ENABLE_KTLS;
+        _ = c.SSL_CTX_set_options(ctx, options);
 
-        // Non-blocking partial-write modes (see constants above).
-        _ = c.SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-
-        // Enable KTLS: offloads symmetric crypto to kernel after handshake.
-        // Silently ignored if kernel or library lacks support.
-        if (enable_ktls)
-            _ = c.SSL_CTX_set_options(ctx, SSL_OP_ENABLE_KTLS);
-
-        return TlsContext{ .ctx = ctx };
+        return .{ .ctx = ctx, .expires_at = expires_at, .ca_digest = ca_digest };
     }
 
     pub fn deinit(self: *TlsContext) void {
@@ -144,594 +147,406 @@ pub const TlsContext = struct {
     }
 };
 
-// ============================================================================
-// TlsConn: per-peer TLS connection state
-// ============================================================================
+fn digestFile(path: []const u8) ![32]u8 {
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try file.read(&buf);
+        if (n == 0) return hash.finalResult();
+        hash.update(buf[0..n]);
+    }
+}
 
-/// Caller-supplied TLSA lookup outcome for a connection.
-pub const TlsaSource = union(enum) {
-    /// No TLSA lookup is wired for this connection; use the CA path.
-    none,
-    /// Records returned by the caller's resolver.
-    records: []const dane.Record,
-    /// The caller's TLSA lookup failed or returned a bogus answer.
-    failed,
-};
+/// Every node dials and accepts, so its certificate needs both purposes.
+fn allowsBothRoles(leaf: *c.X509) bool {
+    return c.X509_check_purpose(leaf, c.X509_PURPOSE_SSL_SERVER, 0) == 1 and
+        c.X509_check_purpose(leaf, c.X509_PURPOSE_SSL_CLIENT, 0) == 1;
+}
 
-/// Per-connection verification inputs. `records` and `names` must outlive
-/// the handshake.
-pub const Auth = struct {
-    tlsa: TlsaSource = .none,
-    names: []const []const u8 = &.{},
-    policy: dane.Policy = .{ .dane_ee_name_check = true },
+fn hasName(leaf: *c.X509, name: []const u8) bool {
+    return c.X509_check_host(leaf, name.ptr, name.len, name_flags, null) == 1;
+}
+
+fn checkOwnCertificate(ctx: *c.SSL_CTX, name: []const u8) TlsError!i64 {
+    const leaf = c.SSL_CTX_get0_certificate(ctx) orelse return error.CertLoadFailed;
+    if (!allowsBothRoles(leaf)) return error.OwnCertUsage;
+    if (c.X509_cmp_current_time(c.X509_get0_notBefore(leaf)) >= 0) return error.OwnCertExpired;
+    if (c.X509_cmp_current_time(c.X509_get0_notAfter(leaf)) <= 0) return error.OwnCertExpired;
+    if (!hasName(leaf, name)) return error.OwnCertName;
+    var days: c_int = 0;
+    var seconds: c_int = 0;
+    if (c.ASN1_TIME_diff(&days, &seconds, null, c.X509_get0_notAfter(leaf)) != 1) return error.CertLoadFailed;
+    return std.time.timestamp() + @as(i64, days) * std.time.s_per_day + seconds;
+}
+
+/// Why a verified peer was accepted.
+pub const Trust = enum {
+    dane,
+    ca_no_records,
+    ca_no_usable_records,
+    ca_dane_unavailable,
+
+    pub fn text(self: Trust) []const u8 {
+        return switch (self) {
+            .dane => "DANE verified",
+            .ca_no_records => "CA verified (no TLSA records)",
+            .ca_no_usable_records => "CA verified (no usable TLSA record)",
+            .ca_dane_unavailable => "CA verified (DANE unavailable: TLSA lookup failed)",
+        };
+    }
 };
 
 pub const TlsConn = struct {
     ssl: *c.SSL,
-    auth_set: dane.RecordSet = undefined,
-    auth_policy: dane.Policy = .{ .dane_ee_name_check = true },
-    auth_prepared: dane_openssl.Prepared = .no_usable_records,
-    auth_module: bool = false,
+    table: *const members.Table,
+    /// The member being dialed; null when accepting.
+    expected: ?*Member,
+    /// Set by the handshake once the certificate has been verified.
+    member: ?*Member = null,
+    trust: Trust = .dane,
+    /// Why the certificate was refused.
+    refusal: ?[]const u8 = null,
+    established: bool = false,
 
-    /// Create a server-side (accepting) TLS connection.
-    /// The fd must already be connected and non-blocking.
-    pub fn initServer(ctx: TlsContext, fd: posix.fd_t) TlsError!TlsConn {
-        return initServerAuth(ctx, fd, .{});
-    }
-
-    pub fn initServerAuth(ctx: TlsContext, fd: posix.fd_t, auth: Auth) TlsError!TlsConn {
-        const ssl = c.SSL_new(ctx.ctx) orelse return TlsError.InitFailed;
+    /// Heap-allocated: the verify callback holds a pointer to it.  `fd` is
+    /// connected and non-blocking.
+    pub fn create(
+        alloc: Allocator,
+        ctx: TlsContext,
+        fd: posix.fd_t,
+        table: *const members.Table,
+        expected: ?*Member,
+    ) (TlsError || Allocator.Error)!*TlsConn {
+        c.ERR_clear_error();
+        const self = try alloc.create(TlsConn);
+        errdefer alloc.destroy(self);
+        const ssl = c.SSL_new(ctx.ctx) orelse return error.InitFailed;
         errdefer c.SSL_free(ssl);
-        if (c.SSL_set_fd(ssl, @intCast(fd)) != 1)
-            return TlsError.InitFailed;
-        c.SSL_set_accept_state(ssl);
-        var tc = TlsConn{ .ssl = ssl };
-        try tc.applyAuth(auth);
-        return tc;
-    }
-
-    /// Create a client-side (dialing) TLS connection.
-    pub fn initClient(ctx: TlsContext, fd: posix.fd_t) TlsError!TlsConn {
-        return initClientAuth(ctx, fd, .{});
-    }
-
-    pub fn initClientAuth(ctx: TlsContext, fd: posix.fd_t, auth: Auth) TlsError!TlsConn {
-        const ssl = c.SSL_new(ctx.ctx) orelse return TlsError.InitFailed;
-        errdefer c.SSL_free(ssl);
-        if (c.SSL_set_fd(ssl, @intCast(fd)) != 1)
-            return TlsError.InitFailed;
-        c.SSL_set_connect_state(ssl);
-        var tc = TlsConn{ .ssl = ssl };
-        try tc.applyAuth(auth);
-        return tc;
-    }
-
-    fn applyAuth(self: *TlsConn, auth: Auth) TlsError!void {
-        switch (auth.tlsa) {
-            .failed => return TlsError.TlsaLookupFailed,
-            .none => {
-                if (auth.names.len == 0) return;
-                self.auth_set = dane.RecordSet.init(&.{}) catch return TlsError.InitFailed;
-            },
-            .records => |records| {
-                if (auth.names.len == 0) return TlsError.InitFailed;
-                self.auth_set = dane.RecordSet.init(records) catch return TlsError.InitFailed;
-            },
+        self.* = .{ .ssl = ssl, .table = table, .expected = expected };
+        if (c.SSL_set_ex_data(ssl, 0, self) != 1) return error.InitFailed;
+        if (c.SSL_set_fd(ssl, fd) != 1) return error.InitFailed;
+        if (expected) |m| {
+            if (c.SSL_ctrl(
+                ssl,
+                c.SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                c.TLSEXT_NAMETYPE_host_name,
+                @ptrCast(@constCast(m.name.ptr)),
+            ) != 1) return error.InitFailed;
+            c.SSL_set_connect_state(ssl);
+        } else {
+            c.SSL_set_accept_state(ssl);
         }
-        const refs: dane.ReferenceIds = .{ .names = auth.names };
-        self.auth_policy = auth.policy;
-        self.auth_prepared = dane_openssl.prepare(@ptrCast(self.ssl), &self.auth_set, refs, auth.policy) catch |err| switch (err) {
-            error.UnusableRecords => return TlsError.CertRejected,
-            else => return TlsError.InitFailed,
-        };
-        self.auth_module = true;
+        return self;
     }
 
-    /// Perform or continue the TLS handshake (non-blocking).
-    /// Returns want_read/want_write when the socket isn't ready;
-    /// the caller re-arms the appropriate kqueue filter and retries.
+    pub fn destroy(self: *TlsConn, alloc: Allocator) void {
+        // One close_notify, never waited for.
+        if (self.established) {
+            c.ERR_clear_error();
+            _ = c.SSL_shutdown(self.ssl);
+        }
+        c.SSL_free(self.ssl);
+        c.ERR_clear_error();
+        alloc.destroy(self);
+    }
+
+    /// Perform or continue the handshake.  On .complete, `member` is set.
     pub fn doHandshake(self: *TlsConn) TlsError!HandshakeResult {
+        c.ERR_clear_error();
         const ret = c.SSL_do_handshake(self.ssl);
         if (ret == 1) {
-            if (self.auth_module) {
-                const verdict = dane_openssl.verdict(@ptrCast(self.ssl), self.auth_prepared, &self.auth_set, self.auth_policy);
-                if (verdict.outcome != .verified) {
-                    drainErrorQueue();
-                    return TlsError.CertRejected;
-                }
-            }
+            if (self.member == null) return error.CertRejected;
+            self.established = true;
             return .complete;
         }
-
         const err = c.SSL_get_error(self.ssl, ret);
         switch (err) {
             c.SSL_ERROR_WANT_READ => return .want_read,
             c.SSL_ERROR_WANT_WRITE => return .want_write,
             else => {
-                if (self.auth_module) {
-                    const verdict = dane_openssl.verdict(@ptrCast(self.ssl), self.auth_prepared, &self.auth_set, self.auth_policy);
-                    if (verdict.outcome == .failed) {
-                        const failure = verdict.failure orelse .backend_error;
-                        if (failure != .backend_error) {
-                            drainErrorQueue();
-                            return TlsError.CertRejected;
-                        }
-                    }
-                }
-                drainErrorQueue();
-                return TlsError.HandshakeFailed;
+                if (self.refusal != null) return error.CertRejected;
+                logSslError("handshake", err);
+                return error.HandshakeFailed;
             },
         }
     }
 
-    /// Read decrypted data.  With KTLS active this is a thin wrapper
-    /// over kernel recvmsg; without KTLS it decrypts in userspace.
     pub fn read(self: *TlsConn, buf: []u8) TlsError!IoResult {
+        c.ERR_clear_error();
         const ret = c.SSL_read(self.ssl, buf.ptr, @intCast(buf.len));
         if (ret > 0) return .{ .ok = @intCast(ret) };
-
         const err = c.SSL_get_error(self.ssl, ret);
-        return switch (err) {
-            c.SSL_ERROR_WANT_READ => .want_read,
-            c.SSL_ERROR_WANT_WRITE => .want_write,
-            c.SSL_ERROR_ZERO_RETURN => TlsError.ConnectionClosed,
+        switch (err) {
+            c.SSL_ERROR_WANT_READ => return .want_read,
+            c.SSL_ERROR_WANT_WRITE => return .want_write,
+            c.SSL_ERROR_ZERO_RETURN => return error.ConnectionClosed,
             else => {
+                // Alerts are fatal; no close_notify may follow.
+                self.established = false;
                 logSslError("read", err);
-                return TlsError.ReadFailed;
+                return error.ReadFailed;
             },
-        };
+        }
     }
 
-    /// Write data.  With KTLS active this is a thin wrapper over
-    /// kernel sendmsg; without KTLS it encrypts in userspace.
+    /// After want_*, the retry must pass the identical pointer and length:
+    /// with kernel TLS OpenSSL keeps using the caller's buffer.
     pub fn write(self: *TlsConn, data: []const u8) TlsError!IoResult {
+        c.ERR_clear_error();
         const ret = c.SSL_write(self.ssl, data.ptr, @intCast(data.len));
         if (ret > 0) return .{ .ok = @intCast(ret) };
-
         const err = c.SSL_get_error(self.ssl, ret);
-        return switch (err) {
-            c.SSL_ERROR_WANT_READ => .want_read,
-            c.SSL_ERROR_WANT_WRITE => .want_write,
+        switch (err) {
+            c.SSL_ERROR_WANT_READ => return .want_read,
+            c.SSL_ERROR_WANT_WRITE => return .want_write,
             else => {
+                self.established = false;
                 logSslError("write", err);
-                return TlsError.WriteFailed;
+                return error.WriteFailed;
             },
+        }
+    }
+
+    pub const Ktls = struct { tx: bool, rx: bool };
+
+    /// Whether the kernel took over each direction.
+    pub fn ktls(self: *TlsConn) Ktls {
+        return .{
+            .tx = c.BIO_ctrl(c.SSL_get_wbio(self.ssl), c.BIO_CTRL_GET_KTLS_SEND, 0, null) > 0,
+            .rx = c.BIO_ctrl(c.SSL_get_rbio(self.ssl), c.BIO_CTRL_GET_KTLS_RECV, 0, null) > 0,
         };
     }
 
-    /// Bytes already decrypted in the SSL internal buffer.
-    pub fn pending(self: *TlsConn) usize {
-        const ret = c.SSL_pending(self.ssl);
-        return if (ret > 0) @intCast(ret) else 0;
+    pub fn cipher(self: *TlsConn) []const u8 {
+        return std.mem.span(c.SSL_get_cipher_name(self.ssl));
     }
 
-    /// Extract the peer's leaf certificate as DER-encoded bytes.
-    /// Caller owns the returned memory; null if no peer cert.
-    pub fn getPeerCertDer(self: *TlsConn, alloc: std.mem.Allocator) TlsError!?[]u8 {
-        const x509 = c.SSL_get0_peer_certificate(self.ssl) orelse return null;
-        const der_len = c.i2d_X509(x509, null);
-        if (der_len <= 0) return null;
-
-        const buf = alloc.alloc(u8, @intCast(der_len)) catch return TlsError.OutOfMemory;
-        errdefer alloc.free(buf);
-
-        var ptr: [*c]u8 = buf.ptr;
-        const written = c.i2d_X509(x509, &ptr);
-        if (written != der_len) {
-            alloc.free(buf);
-            return null;
+    /// Verify the peer's certificate.  Returns the member it belongs to, or
+    /// null with `refusal` set.
+    fn verify(self: *TlsConn, store_ctx: *c.X509_STORE_CTX) ?*Member {
+        const leaf = c.X509_STORE_CTX_get0_cert(store_ctx) orelse return self.refuse("no certificate");
+        const m = self.selectMember(leaf) orelse return null;
+        if (!allowsBothRoles(leaf))
+            return self.refuse("certificate does not allow both serverAuth and clientAuth");
+        switch (m.tlsa) {
+            .pending => return self.refuse("TLSA lookup for this member has not finished"),
+            .none => self.trust = .ca_no_records,
+            .unavailable => self.trust = .ca_dane_unavailable,
+            .records => |records| switch (self.verifyDane(store_ctx, m, records.items)) {
+                .verified => {
+                    self.trust = .dane;
+                    return m;
+                },
+                .failed => return null,
+                .no_usable_records => self.trust = .ca_no_usable_records,
+            },
         }
-        return buf;
+
+        const param = c.X509_STORE_CTX_get0_param(store_ctx) orelse return self.refuse("internal error");
+        c.X509_VERIFY_PARAM_set_hostflags(param, name_flags);
+        if (c.X509_VERIFY_PARAM_set1_host(param, m.name.ptr, m.name.len) != 1) return self.refuse("internal error");
+        if (c.X509_verify_cert(store_ctx) != 1)
+            return self.refuse(std.mem.span(c.X509_verify_cert_error_string(c.X509_STORE_CTX_get_error(store_ctx))));
+        return m;
     }
 
-    /// Initiate a clean TLS shutdown (close_notify).
-    pub fn shutdown(self: *TlsConn) void {
-        _ = c.SSL_shutdown(self.ssl);
+    /// The one configured member named by the certificate.  This only decides
+    /// which member to verify against; it authenticates nothing.
+    fn selectMember(self: *TlsConn, leaf: *c.X509) ?*Member {
+        var found: ?*Member = null;
+        for (self.table.items.items) |m| {
+            if (!hasName(leaf, m.name)) continue;
+            if (found != null) return self.refuse("certificate names more than one member");
+            found = m;
+        }
+        const m = found orelse return self.refuse("certificate names no configured member");
+        if (self.expected) |e| {
+            if (e != m) return self.refuse("certificate belongs to a different member");
+        }
+        return m;
     }
 
-    pub fn deinit(self: *TlsConn) void {
-        c.SSL_free(self.ssl);
-        self.ssl = undefined;
+    const DaneOutcome = enum { verified, failed, no_usable_records };
+
+    fn verifyDane(
+        self: *TlsConn,
+        store_ctx: *c.X509_STORE_CTX,
+        m: *const Member,
+        records: []const dane.Record,
+    ) DaneOutcome {
+        const set = dane.RecordSet.init(records) catch {
+            _ = self.refuse("too many TLSA records");
+            return .failed;
+        };
+        var chain = DerChain{};
+        defer chain.deinit();
+        if (!chain.load(store_ctx)) {
+            _ = self.refuse("certificate chain is too long or malformed");
+            return .failed;
+        }
+        const names = [_][]const u8{m.name};
+        const verdict = dane_openssl.verifyDerChain(
+            @ptrCast(c.SSL_get_SSL_CTX(self.ssl).?),
+            &set,
+            .{ .names = &names },
+            .{ .dane_ee_name_check = true },
+            chain.items[0],
+            chain.items[1..chain.len],
+        );
+        switch (verdict.outcome) {
+            .verified => return .verified,
+            .no_usable_records => return .no_usable_records,
+            .failed => {
+                _ = self.refuse(if (verdict.failure) |f| @tagName(f) else "DANE verification failed");
+                return .failed;
+            },
+        }
+    }
+
+    fn refuse(self: *TlsConn, why: []const u8) ?*Member {
+        self.refusal = why;
+        return null;
     }
 };
 
-fn drainErrorQueue() void {
-    while (c.ERR_get_error() != 0) {}
+/// DER copies of the peer's certificates, leaf first.
+const DerChain = struct {
+    items: [max_chain + 1][]const u8 = undefined,
+    len: usize = 0,
+
+    fn load(self: *DerChain, store_ctx: *c.X509_STORE_CTX) bool {
+        if (!self.push(c.X509_STORE_CTX_get0_cert(store_ctx))) return false;
+        const sent = c.X509_STORE_CTX_get0_untrusted(store_ctx);
+        var i: c_int = 0;
+        while (i < c.OPENSSL_sk_num(@ptrCast(sent))) : (i += 1) {
+            const x: ?*c.X509 = @ptrCast(@alignCast(c.OPENSSL_sk_value(@ptrCast(sent), i)));
+            // OpenSSL lists the leaf here as well.
+            if (x == c.X509_STORE_CTX_get0_cert(store_ctx)) continue;
+            if (!self.push(x)) return false;
+        }
+        return true;
+    }
+
+    fn push(self: *DerChain, x: ?*c.X509) bool {
+        if (self.len == self.items.len) return false;
+        var der: [*c]u8 = null;
+        const n = c.i2d_X509(x, &der);
+        if (n <= 0) return false;
+        self.items[self.len] = der[0..@intCast(n)];
+        self.len += 1;
+        return true;
+    }
+
+    fn deinit(self: *DerChain) void {
+        for (self.items[0..self.len]) |der|
+            c.CRYPTO_free(@ptrCast(@constCast(der.ptr)), "tls.zig", 0);
+    }
+};
+
+/// Replaces X509_verify_cert for every handshake in both directions.
+fn verifyCallback(store_ctx: ?*c.X509_STORE_CTX, _: ?*anyopaque) callconv(.c) c_int {
+    const sc = store_ctx orelse return 0;
+    const ssl = c.X509_STORE_CTX_get_ex_data(sc, c.SSL_get_ex_data_X509_STORE_CTX_idx());
+    const conn = c.SSL_get_ex_data(@ptrCast(ssl), 0) orelse return 0;
+    const self: *TlsConn = @ptrCast(@alignCast(conn));
+    if (self.verify(sc)) |m| {
+        self.member = m;
+        c.X509_STORE_CTX_set_error(sc, c.X509_V_OK);
+        return 1;
+    }
+    if (c.X509_STORE_CTX_get_error(sc) == c.X509_V_OK)
+        c.X509_STORE_CTX_set_error(sc, c.X509_V_ERR_APPLICATION_VERIFICATION);
+    return 0;
 }
 
-/// Rig diagnostics: surface the OpenSSL error behind a failed SSL_read/
-/// SSL_write (stderr -> daemon log).  Without this, "read failed"/
-/// "write failed" drops are opaque.
+/// The OpenSSL error behind a failed call (stderr -> daemon log).
 fn logSslError(comptime op: []const u8, ssl_err: c_int) void {
+    const errno = std.c._errno().*;
     var ebuf: [256]u8 = undefined;
     const code = c.ERR_get_error();
     if (code != 0) {
         c.ERR_error_string_n(code, &ebuf, ebuf.len);
         std.debug.print("brfsd[tls] {s} failed: ssl_err={d} {s}\n", .{ op, ssl_err, std.mem.sliceTo(&ebuf, 0) });
     } else {
-        std.debug.print("brfsd[tls] {s} failed: ssl_err={d} (no ssl error queued)\n", .{ op, ssl_err });
+        std.debug.print("brfsd[tls] {s} failed: ssl_err={d} errno={d}\n", .{ op, ssl_err, errno });
     }
-    drainErrorQueue();
+    c.ERR_clear_error();
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
+// ---- tests ----
+//
+// Refusals are tested through Peer.startTls in peer.zig; these cover loading
+// the node's own certificate.
 
 const t = std.testing;
+const testpki = @import("testpki.zig");
 
-const CertDir = struct {
-    tmp: std.testing.TmpDir,
-    path_buf: [std.fs.max_path_bytes]u8 = undefined,
-    path_len: usize = 0,
+test "sessions cannot be resumed" {
+    // A resumed session would skip the certificate check.
+    const alloc = t.allocator;
+    var pki = try testpki.Dir.init(alloc);
+    defer pki.deinit();
+    try pki.makeLeaf("a", .{ .san = "DNS:node-a" });
+    try pki.makeLeaf("b", .{ .san = "DNS:node-b" });
+    var ctx_a = try pki.context("a", "node-a", "ca");
+    defer ctx_a.deinit();
+    var ctx_b = try pki.context("b", "node-b", "ca");
+    defer ctx_b.deinit();
+    var table = members.Table.init(alloc);
+    defer table.deinit();
+    (try table.add("node-a", 1)).tlsa = .none;
+    (try table.add("node-b", 1)).tlsa = .none;
 
-    fn init() !CertDir {
-        var self = CertDir{ .tmp = std.testing.tmpDir(.{}) };
-        const p = try self.tmp.dir.realpath(".", &self.path_buf);
-        self.path_len = p.len;
-        return self;
+    var fds: [2]c_int = undefined;
+    const kind = posix.SOCK.STREAM | posix.SOCK.NONBLOCK;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(posix.AF.UNIX, kind, 0, &fds));
+    defer for (fds) |fd| posix.close(fd);
+    const client = try TlsConn.create(alloc, ctx_a, fds[0], &table, table.find("node-b"));
+    defer client.destroy(alloc);
+    const server = try TlsConn.create(alloc, ctx_b, fds[1], &table, null);
+    defer server.destroy(alloc);
+    for (0..8) |_| {
+        if (!client.established) _ = try client.doHandshake();
+        if (!server.established) _ = try server.doHandshake();
     }
+    try t.expect(client.established and server.established);
 
-    fn path(self: *const CertDir) []const u8 {
-        return self.path_buf[0..self.path_len];
-    }
-
-    fn deinit(self: *CertDir) void {
-        self.tmp.cleanup();
-    }
-};
-
-fn openssl(alloc: std.mem.Allocator, cwd: []const u8, args: []const []const u8) !void {
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(alloc);
-    try argv.append(alloc, "openssl");
-    try argv.appendSlice(alloc, args);
-    const res = try std.process.Child.run(.{
-        .allocator = alloc,
-        .argv = argv.items,
-        .cwd = cwd,
-        .max_output_bytes = 1 << 20,
-    });
-    defer alloc.free(res.stdout);
-    defer alloc.free(res.stderr);
-    switch (res.term) {
-        .Exited => |code| if (code != 0) {
-            std.debug.print("openssl {s} failed ({d}): {s}\n", .{ args[0], code, res.stderr });
-            return error.OpensslFailed;
-        },
-        else => return error.OpensslFailed,
-    }
+    // A ticket would arrive before the first application data.
+    try t.expectEqual(@as(usize, 1), (try server.write("x")).ok);
+    var buf: [8]u8 = undefined;
+    try t.expectEqual(@as(usize, 1), (try client.read(&buf)).ok);
+    try t.expectEqual(@as(c_int, 0), c.SSL_SESSION_is_resumable(c.SSL_get_session(client.ssl)));
 }
 
-fn makeCa(
-    alloc: std.mem.Allocator,
-    dir: *const CertDir,
-    key_name: []const u8,
-    cert_name: []const u8,
-    cn: []const u8,
-) !void {
-    const subject = try std.fmt.allocPrint(alloc, "/CN={s}", .{cn});
-    defer alloc.free(subject);
-    try openssl(alloc, dir.path(), &.{
-        "req",                                   "-x509",   "-newkey", "ec",      "-pkeyopt",                          "ec_paramgen_curve:P-256",
-        "-nodes",                                "-keyout", key_name,  "-out",    cert_name,                           "-days",
-        "1",                                     "-subj",   subject,   "-addext", "basicConstraints=critical,CA:TRUE", "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
-    });
-}
+test "the node's own certificate is checked when it is loaded" {
+    const alloc = t.allocator;
+    var pki = try testpki.Dir.init(alloc);
+    defer pki.deinit();
+    try pki.makeLeaf("good", .{ .san = "DNS:node-a" });
+    try pki.makeLeaf("server-only", .{ .san = "DNS:node-a", .eku = "serverAuth" });
+    try pki.makeLeaf("client-only", .{ .san = "DNS:node-a", .eku = "clientAuth" });
+    try pki.makeLeaf("expired", .{ .san = "DNS:node-a", .expired = true });
+    try pki.makeLeaf("wildcard", .{ .san = "DNS:*.example" });
 
-fn makeLeafSignedBy(
-    alloc: std.mem.Allocator,
-    dir: *const CertDir,
-    ca_key: []const u8,
-    ca_cert: []const u8,
-    key_name: []const u8,
-    cert_name: []const u8,
-    cn: []const u8,
-    san: []const u8,
-) !void {
-    const subject = try std.fmt.allocPrint(alloc, "/CN={s}", .{cn});
-    defer alloc.free(subject);
-    const csr_name = try std.fmt.allocPrint(alloc, "{s}.csr", .{cert_name});
-    defer alloc.free(csr_name);
-    try openssl(alloc, dir.path(), &.{
-        "req",    "-newkey", "ec",     "-pkeyopt", "ec_paramgen_curve:P-256",
-        "-nodes", "-keyout", key_name, "-out",     csr_name,
-        "-subj",  subject,
-    });
-    const ext_name = try std.fmt.allocPrint(alloc, "{s}.ext", .{cert_name});
-    defer alloc.free(ext_name);
-    const ext = try std.fmt.allocPrint(alloc, "basicConstraints=critical,CA:FALSE\n" ++
-        "keyUsage=critical,digitalSignature\n" ++
-        "extendedKeyUsage=serverAuth,clientAuth\n" ++
-        "subjectAltName=DNS:{s}\n", .{san});
-    defer alloc.free(ext);
-    try dir.tmp.dir.writeFile(.{ .sub_path = ext_name, .data = ext });
-    try openssl(alloc, dir.path(), &.{
-        "x509",            "-req", "-in",     csr_name, "-CA", ca_cert,    "-CAkey", ca_key,
-        "-CAcreateserial", "-out", cert_name, "-days",  "1",   "-extfile", ext_name,
-    });
-}
+    var ctx = try pki.context("good", "node-a", "ca");
+    defer ctx.deinit();
+    const left = ctx.expires_at - std.time.timestamp();
+    try t.expect(left > 23 * 3600 and left <= 24 * 3600);
 
-fn makeChain(
-    alloc: std.mem.Allocator,
-    dir: *const CertDir,
-    out_name: []const u8,
-    leaf_name: []const u8,
-    ca_name: []const u8,
-) !void {
-    const leaf = try dir.tmp.dir.readFileAlloc(alloc, leaf_name, 1 << 20);
-    defer alloc.free(leaf);
-    const ca = try dir.tmp.dir.readFileAlloc(alloc, ca_name, 1 << 20);
-    defer alloc.free(ca);
-    const out = try std.mem.concat(alloc, u8, &.{ leaf, ca });
-    defer alloc.free(out);
-    try dir.tmp.dir.writeFile(.{ .sub_path = out_name, .data = out });
-}
+    try t.expectError(error.OwnCertUsage, pki.context("server-only", "node-a", "ca"));
+    try t.expectError(error.OwnCertUsage, pki.context("client-only", "node-a", "ca"));
+    try t.expectError(error.OwnCertExpired, pki.context("expired", "node-a", "ca"));
+    try t.expectError(error.OwnCertName, pki.context("good", "node-b", "ca"));
+    try t.expectError(error.OwnCertName, pki.context("wildcard", "a.example", "ca"));
+    try t.expectError(error.CaLoadFailed, pki.context("good", "node-a", "missing"));
+    try t.expectError(error.CertLoadFailed, pki.context("missing", "node-a", "ca"));
 
-fn certSha256(alloc: std.mem.Allocator, dir: *const CertDir, pem_name: []const u8) ![32]u8 {
-    const der_name = try std.fmt.allocPrint(alloc, "{s}.der", .{pem_name});
-    defer alloc.free(der_name);
-    try openssl(alloc, dir.path(), &.{
-        "x509", "-in", pem_name, "-outform", "DER", "-out", der_name,
-    });
-    const der = try dir.tmp.dir.readFileAlloc(alloc, der_name, 1 << 20);
-    defer alloc.free(der);
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(der, &out, .{});
-    return out;
-}
-
-/// Real test PKI: CA, leaf (SAN localhost), and leaf+CA chain.
-const RealPki = struct {
-    ca_sha256: [32]u8,
-    leaf_sha256: [32]u8,
-};
-
-fn makeReal(alloc: std.mem.Allocator, dir: *const CertDir) !RealPki {
-    try makeCa(alloc, dir, "ca.key", "ca.pem", "Test Root");
-    try makeLeafSignedBy(alloc, dir, "ca.key", "ca.pem", "leaf.key", "leaf.pem", "leaf", "localhost");
-    try makeChain(alloc, dir, "chain.pem", "leaf.pem", "ca.pem");
-    return .{
-        .ca_sha256 = try certSha256(alloc, dir, "ca.pem"),
-        .leaf_sha256 = try certSha256(alloc, dir, "leaf.pem"),
-    };
-}
-
-fn makeCtx(dir: *const CertDir, cert_name: []const u8, key_name: []const u8) !TlsContext {
-    var cert_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var key_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var ca_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cert_z = try std.fmt.bufPrintZ(&cert_buf, "{s}/{s}", .{ dir.path(), cert_name });
-    const key_z = try std.fmt.bufPrintZ(&key_buf, "{s}/{s}", .{ dir.path(), key_name });
-    const ca_z = try std.fmt.bufPrintZ(&ca_buf, "{s}/ca.pem", .{dir.path()});
-    return TlsContext.init(cert_z.ptr, key_z.ptr, ca_z.ptr, false);
-}
-
-const Pair = struct {
-    fds: [2]c_int,
-    server: TlsConn,
-    client: TlsConn,
-
-    fn init(
-        server_ctx: *TlsContext,
-        client_ctx: *TlsContext,
-        server_auth: Auth,
-        client_auth: Auth,
-    ) !Pair {
-        var fds: [2]c_int = undefined;
-        try t.expectEqual(@as(c_int, 0), std.c.socketpair(
-            std.posix.AF.UNIX,
-            std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
-            0,
-            &fds,
-        ));
-        errdefer posix.close(fds[0]);
-        errdefer posix.close(fds[1]);
-        var pair: Pair = undefined;
-        pair.fds = fds;
-        pair.server = try TlsConn.initServerAuth(server_ctx.*, fds[0], server_auth);
-        errdefer pair.server.deinit();
-        pair.client = try TlsConn.initClientAuth(client_ctx.*, fds[1], client_auth);
-        return pair;
-    }
-
-    fn deinit(self: *Pair) void {
-        self.client.deinit();
-        self.server.deinit();
-        posix.close(self.fds[0]);
-        posix.close(self.fds[1]);
-    }
-
-    fn handshake(self: *Pair) !void {
-        var server_done = false;
-        var client_done = false;
-        var guard: usize = 0;
-        while ((!server_done or !client_done) and guard < 500) : (guard += 1) {
-            if (!client_done) switch (try self.client.doHandshake()) {
-                .complete => client_done = true,
-                .want_read, .want_write => {},
-            };
-            if (!server_done) switch (try self.server.doHandshake()) {
-                .complete => server_done = true,
-                .want_read, .want_write => {},
-            };
-        }
-        if (!server_done or !client_done) return error.HandshakeIncomplete;
-    }
-};
-
-test "DANE-EE accepts a matching leaf and refuses a mismatching record" {
-    const alloc = std.testing.allocator;
-    var dir = try CertDir.init();
-    defer dir.deinit();
-    const pki = try makeReal(alloc, &dir);
-    var server_ctx = try makeCtx(&dir, "chain.pem", "leaf.key");
-    defer server_ctx.deinit();
-    var client_ctx = try makeCtx(&dir, "leaf.pem", "leaf.key");
-    defer client_ctx.deinit();
-
-    const names = [_][]const u8{"localhost"};
-    const records = [_]dane.Record{.{
-        .usage = .dane_ee,
-        .selector = .cert,
-        .matching_type = .sha256,
-        .data = &pki.leaf_sha256,
-    }};
-    var ok_pair = try Pair.init(&server_ctx, &client_ctx, .{}, .{
-        .tlsa = .{ .records = &records },
-        .names = &names,
-    });
-    defer ok_pair.deinit();
-    try ok_pair.handshake();
-
-    const wrong: [32]u8 = @splat(0xaa);
-    const bad_records = [_]dane.Record{.{
-        .usage = .dane_ee,
-        .selector = .cert,
-        .matching_type = .sha256,
-        .data = &wrong,
-    }};
-    var bad_pair = try Pair.init(&server_ctx, &client_ctx, .{}, .{
-        .tlsa = .{ .records = &bad_records },
-        .names = &names,
-    });
-    defer bad_pair.deinit();
-    try t.expectError(TlsError.CertRejected, bad_pair.handshake());
-
-    const other_names = [_][]const u8{"other.example"};
-    var name_pair = try Pair.init(&server_ctx, &client_ctx, .{}, .{
-        .tlsa = .{ .records = &records },
-        .names = &other_names,
-    });
-    defer name_pair.deinit();
-    try t.expectError(TlsError.CertRejected, name_pair.handshake());
-}
-
-test "DANE-TA accepts a chain anchored at the matching CA" {
-    const alloc = std.testing.allocator;
-    var dir = try CertDir.init();
-    defer dir.deinit();
-    const pki = try makeReal(alloc, &dir);
-    var server_ctx = try makeCtx(&dir, "chain.pem", "leaf.key");
-    defer server_ctx.deinit();
-    var client_ctx = try makeCtx(&dir, "leaf.pem", "leaf.key");
-    defer client_ctx.deinit();
-
-    const names = [_][]const u8{"localhost"};
-    const records = [_]dane.Record{.{
-        .usage = .dane_ta,
-        .selector = .cert,
-        .matching_type = .sha256,
-        .data = &pki.ca_sha256,
-    }};
-    var pair = try Pair.init(&server_ctx, &client_ctx, .{}, .{
-        .tlsa = .{ .records = &records },
-        .names = &names,
-    });
-    defer pair.deinit();
-    try pair.handshake();
-}
-
-test "DANE-TA refuses an unrelated leaf next to a copy of the anchor" {
-    const alloc = std.testing.allocator;
-    var dir = try CertDir.init();
-    defer dir.deinit();
-    const pki = try makeReal(alloc, &dir);
-    try makeCa(alloc, &dir, "other.key", "other-ca.pem", "Other Root");
-    try makeLeafSignedBy(alloc, &dir, "other.key", "other-ca.pem", "other-leaf.key", "other-leaf.pem", "leaf", "localhost");
-    try makeChain(alloc, &dir, "forged-chain.pem", "other-leaf.pem", "ca.pem");
-
-    var server_ctx = try makeCtx(&dir, "forged-chain.pem", "other-leaf.key");
-    defer server_ctx.deinit();
-    var client_ctx = try makeCtx(&dir, "leaf.pem", "leaf.key");
-    defer client_ctx.deinit();
-    const names = [_][]const u8{"localhost"};
-    const records = [_]dane.Record{.{
-        .usage = .dane_ta,
-        .selector = .cert,
-        .matching_type = .sha256,
-        .data = &pki.ca_sha256,
-    }};
-    var pair = try Pair.init(&server_ctx, &client_ctx, .{}, .{
-        .tlsa = .{ .records = &records },
-        .names = &names,
-    });
-    defer pair.deinit();
-    try t.expectError(TlsError.CertRejected, pair.handshake());
-}
-
-test "DANE-TA refuses a leaf whose name differs from the reference" {
-    const alloc = std.testing.allocator;
-    var dir = try CertDir.init();
-    defer dir.deinit();
-    const pki = try makeReal(alloc, &dir);
-    var server_ctx = try makeCtx(&dir, "chain.pem", "leaf.key");
-    defer server_ctx.deinit();
-    var client_ctx = try makeCtx(&dir, "leaf.pem", "leaf.key");
-    defer client_ctx.deinit();
-    const names = [_][]const u8{"other.example"};
-    const records = [_]dane.Record{.{
-        .usage = .dane_ta,
-        .selector = .cert,
-        .matching_type = .sha256,
-        .data = &pki.ca_sha256,
-    }};
-    var pair = try Pair.init(&server_ctx, &client_ctx, .{}, .{
-        .tlsa = .{ .records = &records },
-        .names = &names,
-    });
-    defer pair.deinit();
-    try t.expectError(TlsError.CertRejected, pair.handshake());
-}
-
-test "no TLSA records use the CA path and refuse an untrusted chain" {
-    const alloc = std.testing.allocator;
-    var dir = try CertDir.init();
-    defer dir.deinit();
-    _ = try makeReal(alloc, &dir);
-    var trusted_server = try makeCtx(&dir, "chain.pem", "leaf.key");
-    defer trusted_server.deinit();
-    var client_ctx = try makeCtx(&dir, "leaf.pem", "leaf.key");
-    defer client_ctx.deinit();
-    const names = [_][]const u8{"localhost"};
-    var trusted_pair = try Pair.init(&trusted_server, &client_ctx, .{}, .{
-        .tlsa = .none,
-        .names = &names,
-    });
-    defer trusted_pair.deinit();
-    try trusted_pair.handshake();
-
-    try makeCa(alloc, &dir, "other.key", "other-ca.pem", "Other Root");
-    try makeLeafSignedBy(alloc, &dir, "other.key", "other-ca.pem", "other-leaf.key", "other-leaf.pem", "leaf", "localhost");
-    try makeChain(alloc, &dir, "untrusted-chain.pem", "other-leaf.pem", "other-ca.pem");
-    var untrusted_server = try makeCtx(&dir, "untrusted-chain.pem", "other-leaf.key");
-    defer untrusted_server.deinit();
-    var untrusted_pair = try Pair.init(&untrusted_server, &client_ctx, .{}, .{
-        .tlsa = .none,
-        .names = &names,
-    });
-    defer untrusted_pair.deinit();
-    try t.expectError(TlsError.CertRejected, untrusted_pair.handshake());
-}
-
-test "failed TLSA lookup refuses the connection" {
-    const alloc = std.testing.allocator;
-    var dir = try CertDir.init();
-    defer dir.deinit();
-    _ = try makeReal(alloc, &dir);
-    var server_ctx = try makeCtx(&dir, "chain.pem", "leaf.key");
-    defer server_ctx.deinit();
-    var client_ctx = try makeCtx(&dir, "leaf.pem", "leaf.key");
-    defer client_ctx.deinit();
-    const names = [_][]const u8{"localhost"};
-    try t.expectError(TlsError.TlsaLookupFailed, Pair.init(&server_ctx, &client_ctx, .{}, .{
-        .tlsa = .failed,
-        .names = &names,
-    }));
-}
-
-test "TlsContext: init fails with bad cert path" {
-    const result = TlsContext.init("/nonexistent/cert.pem", "/nonexistent/key.pem", null, true);
-    try t.expectError(TlsError.CertLoadFailed, result);
+    const cert = try pki.file("good.pem", .{});
+    defer alloc.free(cert);
+    const other_key = try pki.file("expired.key", .{});
+    defer alloc.free(other_key);
+    try t.expectError(error.KeyMismatch, TlsContext.init(.{ .name = "node-a", .cert = cert, .key = other_key }));
+    try t.expectError(error.KeyLoadFailed, TlsContext.init(.{ .name = "node-a", .cert = cert, .key = "/nonexistent" }));
 }

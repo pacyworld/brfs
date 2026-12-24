@@ -34,9 +34,23 @@ fn addDane(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarg
     mod.addImport("dane-openssl", dep.module("dane-openssl"));
 }
 
+/// TLSA lookups through libc's resolver, whose API is C macros.
+fn addTlsaQuery(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addIncludePath(b.path("src"));
+    mod.addCSourceFile(.{ .file = b.path("src/tlsa_query.c") });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const plaintext = b.option(
+        bool,
+        "plaintext",
+        "Lab only: peers talk over unauthenticated, unencrypted TCP instead of mutual TLS",
+    ) orelse false;
+    const options = b.addOptions();
+    options.addOption(bool, "plaintext", plaintext);
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
 
     const ucl_mod = b.createModule(.{
         .root_source_file = b.path("lib/ucl/ucl.zig"),
@@ -57,6 +71,8 @@ pub fn build(b: *std.Build) void {
     addLmdb(b, brfsd_mod);
     addOpenSsl(b, brfsd_mod);
     addDane(b, brfsd_mod, target, optimize);
+    addTlsaQuery(b, brfsd_mod);
+    brfsd_mod.addOptions("build_options", options);
 
     const brfsd = b.addExecutable(.{
         .name = "brfsd",
@@ -95,9 +111,12 @@ pub fn build(b: *std.Build) void {
     addLmdb(b, test_mod);
     addOpenSsl(b, test_mod);
     addDane(b, test_mod, target, optimize);
+    addTlsaQuery(b, test_mod);
+    test_mod.addOptions("build_options", options);
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
+        .filters = b.option([]const []const u8, "test-filter", "Run only tests whose name contains this") orelse &.{},
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit tests");

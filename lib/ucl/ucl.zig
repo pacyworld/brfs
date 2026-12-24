@@ -28,7 +28,7 @@ pub const Object = struct {
         return std.mem.span(k);
     }
 
-    pub fn toString(self: Object) ?[]const u8 {
+    pub fn toString(self: Object) ?[:0]const u8 {
         const s = c.ucl_object_tostring(self.ptr);
         if (s == null) return null;
         return std.mem.span(s);

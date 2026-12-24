@@ -3,7 +3,7 @@
 //! `stats` reads the security.brfs.* sysctl counters (works without a
 //! running brfsd; the kernel module is the source).  Everything else talks
 //! to brfsd's control socket (/var/run/brfsd.sock — 0600, so run via doas):
-//! status, peers, backlog, journal, resync, conflicts list|restore|prune.
+//! see usage() for the commands.
 
 const std = @import("std");
 const posix = std.posix;
@@ -92,7 +92,8 @@ pub fn main() !u8 {
 
     const eq = std.mem.eql;
     if (eq(u8, cmd, "status") or eq(u8, cmd, "peers") or eq(u8, cmd, "backlog") or
-        eq(u8, cmd, "journal") or eq(u8, cmd, "resync") or eq(u8, cmd, "gc"))
+        eq(u8, cmd, "journal") or eq(u8, cmd, "resync") or eq(u8, cmd, "gc") or
+        eq(u8, cmd, "seed"))
         return cmdRemote(cmd);
 
     if (eq(u8, cmd, "conflicts")) {
@@ -177,7 +178,8 @@ fn usage() void {
         "\n" ++
         "Commands (control socket, brfsd must run; root):\n" ++
         "  status                      Node state, content-set counts, ring seq\n" ++
-        "  peers                       Mesh peers: id, state, direction, wbuf\n" ++
+        "  peers                       Mesh peers: name, state, direction, trust\n" ++
+        "  seed                        Start a new mesh from this node's files\n" ++
         "  backlog                     Journal/fetch/completion queue depths\n" ++
         "  journal                     Journal stats (moves, echoes, high_seq)\n" ++
         "  resync                      RESYNC_REQ to all peers + local rescan\n" ++

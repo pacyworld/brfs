@@ -4,7 +4,8 @@
 //! MUST NOT exceed max_frame (16 MiB).  All integers big-endian; strings
 //! length-prefixed.  Byte layouts (the doc's field lists made concrete):
 //!
-//!   HELLO        proto u16 | node_id (u16 len + bytes) | psk (u16 len + bytes) | nonce [16]
+//!   HELLO        proto u16 | node_id u64 | name (u16 len + bytes)
+//!                (a different proto is refused before the rest is parsed)
 //!   ANNOUNCE     origin u64 | seq u64 | flags u16 | mode u16 | size u64 |
 //!                mtime_sec i64 | mtime_nsec u32 | path (u16 len + bytes) | sha256 [32]
 //!   FETCH_REQ    origin u64 | seq u64 | offset u64 | len u32 | path
@@ -50,14 +51,10 @@ const contentset = @import("contentset.zig");
 const rdc = @import("rdc.zig");
 
 pub const max_frame: u32 = 16 * 1024 * 1024;
-/// v2 (Phase 3b): RESYNC_REQ.journal_wm, RESYNC_ENTRY.jseq,
-/// RESYNC_DONE.journal_head.
-/// v3 (D35): the (permanently empty since Phase 3b) version vector leaves
-/// RESYNC_REQ; WM_ECHO added.  Refused by mismatched peers at HELLO.
-/// v4 (D37): CHUNK_REQ + MANIFEST (RDC chunk-manifest transfer mode for
-/// files at/above rdc_min).
-pub const protocol_version: u16 = 4;
-pub const nonce_len = 16;
+/// Limit for a peer that has not completed HELLO.
+pub const max_frame_unready: u32 = 4096;
+/// Peers must speak exactly this version; there is no negotiation.
+pub const protocol_version: u16 = 5;
 
 pub const Op = enum(u16) {
     hello = 1,
@@ -84,9 +81,9 @@ pub const Version = contentset.Version;
 
 pub const Hello = struct {
     proto: u16,
-    node_id: []const u8,
-    psk: []const u8,
-    nonce: [nonce_len]u8,
+    node_id: u64,
+    /// The sender's configured name; must match its certificate.
+    name: []const u8,
 };
 
 pub const Announce = struct {
@@ -251,15 +248,16 @@ pub const Message = union(enum) {
     manifest: Manifest,
 };
 
-pub const DecodeError = error{ Truncated, FrameTooLarge, BadOp, BadPath, TrailingGarbage };
+pub const DecodeError = error{ Truncated, FrameTooLarge, BadOp, BadPath, TrailingGarbage, BadProtocol };
 
 /// Peek at a receive buffer: returns the total frame length (header +
 /// op + payload) if a full frame is buffered, 0 if more bytes are needed,
-/// error if the peer is speaking garbage (drop the connection).
-pub fn frameReady(buf: []const u8) DecodeError!usize {
+/// error if the peer is speaking garbage (drop the connection).  `limit`
+/// is the largest acceptable payload.
+pub fn frameReady(buf: []const u8, limit: u32) DecodeError!usize {
     if (buf.len < 4) return 0;
     const len = std.mem.readInt(u32, buf[0..4], .big);
-    if (len < 2 or len > max_frame) return error.FrameTooLarge;
+    if (len < 2 or len > limit) return error.FrameTooLarge;
     const total = 4 + @as(usize, len);
     if (buf.len < total) return 0;
     return total;
@@ -275,9 +273,8 @@ pub fn encode(alloc: Allocator, msg: Message) ![]u8 {
         .hello => |m| {
             try appendInt(w, alloc, u16, @intFromEnum(Op.hello));
             try appendInt(w, alloc, u16, m.proto);
-            try appendStr(w, alloc, m.node_id);
-            try appendStr(w, alloc, m.psk);
-            try w.appendSlice(alloc, &m.nonce);
+            try appendInt(w, alloc, u64, m.node_id);
+            try appendStr(w, alloc, m.name);
         },
         .announce => |m| {
             try appendInt(w, alloc, u16, @intFromEnum(Op.announce));
@@ -391,11 +388,10 @@ pub fn decode(payload: []const u8) DecodeError!Message {
     const msg: Message = switch (op) {
         .hello => blk: {
             const proto = try r.u16v();
-            const node_id = try r.str();
-            const psk = try r.str();
-            var nonce: [nonce_len]u8 = undefined;
-            try r.bytesInto(&nonce);
-            break :blk .{ .hello = .{ .proto = proto, .node_id = node_id, .psk = psk, .nonce = nonce } };
+            if (proto != protocol_version) return error.BadProtocol;
+            const node_id = try r.u64v();
+            const name = try r.str();
+            break :blk .{ .hello = .{ .proto = proto, .node_id = node_id, .name = name } };
         },
         .announce => blk: {
             const ver = try r.ver();
@@ -610,7 +606,7 @@ const Roundtrip = struct {
 fn roundtrip(msg: Message) !Roundtrip {
     const frame = try encode(t.allocator, msg);
     errdefer t.allocator.free(frame);
-    const total = try frameReady(frame);
+    const total = try frameReady(frame, max_frame);
     try t.expectEqual(frame.len, total);
     return .{ .frame = frame, .msg = try decode(frame[4..]) };
 }
@@ -619,14 +615,12 @@ test "roundtrip every opcode" {
     {
         const rt = try roundtrip(.{ .hello = .{
             .proto = protocol_version,
-            .node_id = "node-a",
-            .psk = "s3cret",
-            .nonce = [_]u8{7} ** nonce_len,
+            .node_id = 0x9f3c61d20a7be854,
+            .name = "node-a.example.net",
         } });
         defer t.allocator.free(rt.frame);
-        try t.expectEqualStrings("node-a", rt.msg.hello.node_id);
-        try t.expectEqualStrings("s3cret", rt.msg.hello.psk);
-        try t.expectEqual(@as(u8, 7), rt.msg.hello.nonce[15]);
+        try t.expectEqual(@as(u64, 0x9f3c61d20a7be854), rt.msg.hello.node_id);
+        try t.expectEqualStrings("node-a.example.net", rt.msg.hello.name);
     }
     {
         const rt = try roundtrip(.{ .announce = .{
@@ -794,20 +788,33 @@ test "manifest decode rejects zero/oversize lens and ragged tails" {
 test "frameReady needs full frame, rejects oversize" {
     const frame = try encode(t.allocator, .{ .fetch_req = .{ .ver = .{ .origin = 1, .seq = 1 }, .offset = 0, .len = 64, .path = "x" } });
     defer t.allocator.free(frame);
-    try t.expectEqual(@as(usize, 0), try frameReady(frame[0..2])); // partial header
-    try t.expectEqual(@as(usize, 0), try frameReady(frame[0 .. frame.len - 1])); // partial body
-    try t.expectEqual(frame.len, try frameReady(frame));
+    try t.expectEqual(@as(usize, 0), try frameReady(frame[0..2], max_frame)); // partial header
+    try t.expectEqual(@as(usize, 0), try frameReady(frame[0 .. frame.len - 1], max_frame)); // partial body
+    try t.expectEqual(frame.len, try frameReady(frame, max_frame));
 
     var big: [4]u8 = undefined;
     std.mem.writeInt(u32, &big, max_frame + 1, .big);
-    try t.expectError(error.FrameTooLarge, frameReady(&big));
+    try t.expectError(error.FrameTooLarge, frameReady(&big, max_frame));
+    std.mem.writeInt(u32, &big, max_frame_unready + 1, .big);
+    try t.expectError(error.FrameTooLarge, frameReady(&big, max_frame_unready));
+    try t.expectEqual(@as(usize, 0), try frameReady(&big, max_frame));
     std.mem.writeInt(u32, &big, 1, .big); // len < 2: no room for op
-    try t.expectError(error.FrameTooLarge, frameReady(&big));
+    try t.expectError(error.FrameTooLarge, frameReady(&big, max_frame));
+}
+
+test "a different protocol version is refused before the rest is parsed" {
+    // Another version may lay out everything after `proto` differently.
+    var body: [4]u8 = undefined;
+    std.mem.writeInt(u16, body[0..2], @intFromEnum(Op.hello), .big);
+    std.mem.writeInt(u16, body[2..4], protocol_version + 1, .big);
+    try t.expectError(error.BadProtocol, decode(&body));
+    std.mem.writeInt(u16, body[2..4], protocol_version, .big);
+    try t.expectError(error.Truncated, decode(&body));
 }
 
 test "mutation battery: every truncation fails decode" {
     const msgs = [_]Message{
-        .{ .hello = .{ .proto = 1, .node_id = "n", .psk = "p", .nonce = [_]u8{0} ** nonce_len } },
+        .{ .hello = .{ .proto = protocol_version, .node_id = 1, .name = "n" } },
         .{ .announce = .{ .ver = .{ .origin = 1, .seq = 2 }, .is_dir = true, .mode = 0o755, .size = 9, .mtime_sec = 1, .mtime_nsec = 2, .path = "d/f", .sha256 = shaOf("q") } },
         .{ .fetch_data = .{ .ver = .{ .origin = 1, .seq = 2 }, .offset = 0, .path = "f", .data = "chunk" } },
         .{ .resync_entry = .{ .ver = .{ .origin = 1, .seq = 2 }, .is_dir = false, .state = .live, .mode = 0o644, .size = 3, .mtime_sec = 4, .mtime_nsec = 5, .path = "p", .sha256 = shaOf("p") } },
@@ -819,7 +826,7 @@ test "mutation battery: every truncation fails decode" {
         var cut: usize = 0;
         while (cut < frame.len) : (cut += 1) {
             const partial = frame[0..cut];
-            const total = frameReady(partial) catch continue;
+            const total = frameReady(partial, max_frame) catch continue;
             if (total == 0) continue; // needs more bytes: fine
             // A shorter buffer must never yield a complete valid frame.
             try t.expect(false);

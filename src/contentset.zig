@@ -59,9 +59,9 @@ pub const Id = struct {
     gen: u64 = 0,
 };
 
-/// ver = (origin_node, origin_seq).  origin is fnv1a64(node_id); seq is a
-/// persistent per-origin strictly monotonic counter.  No wall clock anywhere
-/// in ordering (T18).
+/// ver = (origin, seq).  origin is the node ID of the copy of the state that
+/// made the change; seq is a persistent per-origin strictly monotonic counter.
+/// No wall clock anywhere in ordering (T18).
 pub const Version = struct {
     origin: u64 = 0,
     seq: u64 = 0,
@@ -138,6 +138,8 @@ const meta_local_next_seq = "local_next_seq";
 const meta_ring_seq = "ring_seq";
 const meta_root_fsid = "root_fsid";
 const meta_journal_seq = "journal_seq";
+const meta_node_id = "node_id";
+const meta_joined = "joined";
 /// Seq reservation window: how far flush()/reserveSeqs() keep the
 /// persisted ceiling ahead of the next issuable seq.  Bursts larger than
 /// this between commits take the forced-reserve path in nextVersion().
@@ -149,8 +151,12 @@ const seq_reserve_window: u64 = 65536;
 const legacy_value_len = 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 2 + 1 + 1 + 8 + 32;
 const value_len = legacy_value_len + 8;
 
-pub fn nodeOrigin(node_id: []const u8) u64 {
-    return std.hash.Fnv1a_64.hash(node_id);
+/// 0 means "no node" everywhere, so it is never generated.
+fn newNodeId() u64 {
+    while (true) {
+        const id = std.crypto.random.int(u64);
+        if (id != 0) return id;
+    }
 }
 
 const LmdbError = error{
@@ -210,7 +216,15 @@ pub const ContentSet = struct {
     /// Pending write txn, begun lazily by the first mutation after the
     /// last commit; flush()/checkpoint() commit it (one atomic batch).
     wtxn: ?*c.MDB_txn = null,
-    local_origin: u64,
+    /// This node's ID: random, generated with the env and stored in it.  It
+    /// names this copy of the state, so an env that is missing or rebuilt
+    /// gets a new one and peers start over with a full pull.  Reusing an ID
+    /// on blank state would let peers' old watermarks skip new changes.
+    local_origin: u64 = 0,
+    /// This state has joined the mesh: it completed a RESYNC from a joined
+    /// peer or was seeded by the operator.  Until then the local tree is not
+    /// scanned or announced.
+    joined: bool = false,
     local_next_seq: u64 = 1,
     /// Reserved high-water for local version seqs, persisted in the meta
     /// DBI.  INVARIANT: every issued (local_origin, seq) satisfies
@@ -254,31 +268,32 @@ pub const ContentSet = struct {
     frozen: bool = false,
     /// Phase 3b: per-PEER journal watermarks — the highest contiguous
     /// journal seq we have received-and-applied from each serving member
-    /// (keyed by the SENDER's origin = fnv1a64(node_id)).  Persisted in
-    /// the meta DBI as wm_<origin-hex> keys; a crash replays at most the
-    /// last un-persisted tail, which idempotent apply absorbs.  A local
-    /// journal rebuild does NOT clear these: they index PEER journals.
+    /// (keyed by the SENDER's node ID).  Persisted in the meta DBI as
+    /// wm_<id-hex> keys; a crash replays at most the last un-persisted tail,
+    /// which idempotent apply absorbs.
     wms: std.AutoHashMap(u64, u64),
 
-    /// Open (creating if needed) state_dir/csdb and load every record.
-    /// node_id derives the local origin for version stamping.  A corrupt
-    /// env is moved aside and rebuilt empty with needs_scan set (the
-    /// startup scan / RESYNC pull is the universal floor).
-    pub fn open(alloc: Allocator, state_dir: []const u8, node_id: []const u8) !ContentSet {
-        try std.fs.cwd().makePath(state_dir);
-
-        var self = ContentSet{
+    fn blank(alloc: Allocator, state_dir: []const u8) ContentSet {
+        return .{
             .alloc = alloc,
-            .state_dir = try alloc.dupe(u8, state_dir),
+            .state_dir = state_dir,
             .map = std.StringHashMap(Record).init(alloc),
             .id_index = std.AutoHashMap(DirKey, IdEnt).init(alloc),
             .env = null,
             .dbi_records = 0,
             .dbi_meta = 0,
             .dbi_journal = 0,
-            .local_origin = nodeOrigin(node_id),
             .wms = std.AutoHashMap(u64, u64).init(alloc),
         };
+    }
+
+    /// Open (creating if needed) state_dir/csdb and load every record.  A
+    /// corrupt env is moved aside and rebuilt empty, with a new node ID and
+    /// needs_scan set (the startup scan / RESYNC pull is the universal floor).
+    pub fn open(alloc: Allocator, state_dir: []const u8) !ContentSet {
+        try std.fs.cwd().makePath(state_dir);
+
+        var self = blank(alloc, try alloc.dupe(u8, state_dir));
         errdefer {
             self.closeEnv();
             self.deinitMaps();
@@ -293,13 +308,12 @@ pub const ContentSet = struct {
         self.loadAll() catch {
             self.resetEnvAside();
             self.deinitMaps();
-            self.map = std.StringHashMap(Record).init(alloc);
-            self.id_index = std.AutoHashMap(DirKey, IdEnt).init(alloc);
-            self.local_next_seq = 1;
-            self.ring_seq = 0;
+            self = blank(alloc, self.state_dir);
             self.openEnv() catch return error.EnvOpen;
             self.needs_scan = true;
         };
+        // Persisted by reserveSeqs() below, before the ID is ever used.
+        if (self.local_origin == 0) self.local_origin = newNodeId();
 
         // First-ever start (nothing persisted) has no ground truth at all:
         // the startup scan builds it.
@@ -418,9 +432,10 @@ pub const ContentSet = struct {
         if (self.getMeta(txn, meta_root_fsid)) |v| self.root_fsid = v;
         if (self.getMeta(txn, meta_journal_seq)) |v| self.journal_seq = v;
         self.journal_committed = self.journal_seq; // everything on disk is committed
+        if (self.getMeta(txn, meta_node_id)) |v| self.local_origin = v;
+        if (self.getMeta(txn, meta_joined)) |v| self.joined = v != 0;
 
-        // Phase 3b peer watermarks (wm_<origin hex16> keys; survive local
-        // journal rebuilds — they index PEER journals).
+        // Phase 3b peer watermarks (wm_<node ID hex16> keys).
         var mcur: ?*c.MDB_cursor = null;
         try mdbCheck(c.mdb_cursor_open(txn, self.dbi_meta, &mcur));
         defer c.mdb_cursor_close(mcur);
@@ -633,6 +648,13 @@ pub const ContentSet = struct {
         try self.flush();
     }
 
+    /// Record, durably, that this state has joined the mesh.
+    pub fn setJoined(self: *ContentSet) !void {
+        self.joined = true;
+        try self.ensureTxn();
+        try self.flush();
+    }
+
     /// Persist the current ring consumption point (USN analog).  Cheap;
     /// the daemon calls it on a timer and at shutdown.  Replays after a
     /// crash are safe because every downstream op is idempotent.
@@ -666,6 +688,14 @@ pub const ContentSet = struct {
             return e;
         };
         self.putMeta(meta_journal_seq, self.journal_seq) catch |e| {
+            self.abortTxn();
+            return e;
+        };
+        self.putMeta(meta_node_id, self.local_origin) catch |e| {
+            self.abortTxn();
+            return e;
+        };
+        self.putMeta(meta_joined, @intFromBool(self.joined)) catch |e| {
             self.abortTxn();
             return e;
         };
@@ -1100,10 +1130,23 @@ fn tmpStateDir(alloc: Allocator, tmp: *std.testing.TmpDir) ![]u8 {
     return tmp.dir.realpathAlloc(alloc, ".");
 }
 
+const test_node_id: u64 = 0x7e57;
+
+/// Open with a known node ID, so records can be built before the env exists.
+fn openTest(alloc: Allocator, dir: []const u8) !ContentSet {
+    var cs = try ContentSet.open(alloc, dir);
+    errdefer cs.close();
+    if (cs.local_origin != test_node_id) {
+        cs.local_origin = test_node_id;
+        try cs.reserveSeqs();
+    }
+    return cs;
+}
+
 fn sampleRecord(seq: u64) Record {
     return .{
         .id = .{ .fsid = 111, .fileid = 222, .gen = 3 },
-        .ver = .{ .origin = nodeOrigin("test-node"), .seq = seq },
+        .ver = .{ .origin = test_node_id, .seq = seq },
         .size = 4096,
         .mtime_sec = 1_700_000_000,
         .mtime_nsec = 123,
@@ -1139,7 +1182,7 @@ test "upsert, lookup, tombstone, dir index" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "test-node");
+    var cs = try openTest(alloc, dir);
     defer cs.close();
 
     var drec = sampleRecord(1);
@@ -1171,7 +1214,7 @@ test "persistence roundtrip incl. flush and seq recovery" {
     defer alloc.free(dir);
 
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         try cs.upsert("a.txt", sampleRecord(1));
         var r2 = sampleRecord(2);
         r2.is_dir = true;
@@ -1185,7 +1228,7 @@ test "persistence roundtrip incl. flush and seq recovery" {
         cs.close();
     }
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         defer cs.close();
         try std.testing.expect(!cs.needs_scan);
         try std.testing.expectEqual(@as(u64, 4242), cs.ring_seq);
@@ -1207,7 +1250,7 @@ test "persistence roundtrip incl. flush and seq recovery" {
         try cs.flush();
     }
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         defer cs.close();
         try std.testing.expectEqual(@as(u64, 8192), cs.lookup("a.txt").?.size);
         try std.testing.expect(cs.local_next_seq >= 5);
@@ -1222,14 +1265,14 @@ test "kill -9 discards only the uncommitted batch (gap #12)" {
     defer alloc.free(dir);
 
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         try cs.upsert("committed.txt", sampleRecord(1));
         try cs.flush(); // durable
         try cs.upsert("uncommitted.txt", sampleRecord(2)); // pending only
         cs.abortAndClose(); // crash: no commit, no orderly close
     }
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         defer cs.close();
         try std.testing.expect(!cs.needs_scan); // a crash is normal wear
         try std.testing.expect(cs.lookup("committed.txt") != null);
@@ -1243,7 +1286,7 @@ test "kill -9 discards only the uncommitted batch (gap #12)" {
         try cs.flush();
     }
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         defer cs.close();
         try std.testing.expect(cs.lookup("committed.txt") != null);
         try std.testing.expect(cs.lookup("after.txt") != null);
@@ -1259,13 +1302,13 @@ test "kill -9 mid-burst never reuses an announced version seq" {
 
     var issued: [3]u64 = undefined;
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         // Announces go out immediately; nothing commits before the crash.
         for (0..3) |i| issued[i] = cs.nextVersion().seq;
         cs.abortAndClose(); // kill -9: pending batch (incl. nothing) lost
     }
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         defer cs.close();
         // The reserved ceiling persisted at open: the reloaded counter is
         // strictly ahead of every seq the dead incarnation announced.
@@ -1290,7 +1333,7 @@ test "corrupt env is moved aside and rebuilt via scan floor" {
     defer alloc.free(data_path);
     try std.fs.cwd().writeFile(.{ .sub_path = data_path, .data = &[_]u8{0xff} ** 4096 });
 
-    var cs = try ContentSet.open(alloc, dir, "test-node");
+    var cs = try openTest(alloc, dir);
     defer cs.close();
     try std.testing.expect(cs.needs_scan);
     try cs.upsert("rebuilt.txt", sampleRecord(1));
@@ -1306,7 +1349,7 @@ test "tombstone GC respects the retention TTL (gap #7)" {
 
     const now = std.time.timestamp();
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         try cs.upsert("keep.txt", sampleRecord(1));
         var tomb = sampleRecord(50); // local origin, high seq: meta floor
         tomb.state = .deleted;
@@ -1321,7 +1364,7 @@ test "tombstone GC respects the retention TTL (gap #7)" {
         cs.close();
     }
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         defer cs.close();
         try std.testing.expect(cs.lookup("gone.txt") == null); // GC is durable
         try std.testing.expect(cs.lookup("keep.txt") != null);
@@ -1348,7 +1391,7 @@ test "tombstone GC: all-member-ack horizon collects before TTL (gap #7)" {
     var yes = H{ .cover = true };
     var no = H{ .cover = false };
 
-    var cs = try ContentSet.open(alloc, dir, "test-node");
+    var cs = try openTest(alloc, dir);
     defer cs.close();
     var tomb = sampleRecord(7);
     tomb.state = .deleted;
@@ -1380,7 +1423,7 @@ test "D35: upserts stamp their journal seq; the horizon consults it" {
         }
     };
 
-    var cs = try ContentSet.open(alloc, dir, "test-node");
+    var cs = try openTest(alloc, dir);
     defer cs.close();
 
     try cs.upsert("live.txt", sampleRecord(1));
@@ -1432,7 +1475,7 @@ test "D35: legacy pre-journal_seq loads decode provenance-0 and still stream" {
         // Plant a legacy record + legacy journal entry exactly as a
         // pre-D35 daemon wrote them (short body; the old meta counter
         // held the planted seq).
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         try cs.ensureTxn();
         const path = "legacy.txt";
         var rk = mval(path);
@@ -1452,7 +1495,7 @@ test "D35: legacy pre-journal_seq loads decode provenance-0 and still stream" {
         cs.close();
     }
     {
-        var cs = try ContentSet.open(alloc, dir, "test-node");
+        var cs = try openTest(alloc, dir);
         defer cs.close();
 
         // The legacy record loads with provenance 0 (TTL-only GC track).
@@ -1495,7 +1538,7 @@ test "gap #9 delete-vs-modify rule: LWW on (seq, origin) decides" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "test-node");
+    var cs = try openTest(alloc, dir);
     defer cs.close();
 
     // Tombstone N lands.
@@ -1540,7 +1583,7 @@ test "empty first start requests a scan" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "test-node");
+    var cs = try openTest(alloc, dir);
     defer cs.close();
     try std.testing.expect(cs.needs_scan);
 }
@@ -1552,7 +1595,7 @@ test "id index: learn, gen guard, drop" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "test-node");
+    var cs = try openTest(alloc, dir);
     defer cs.close();
 
     try cs.learnId(55, 100, 7, "sub/file.txt");
@@ -1588,7 +1631,7 @@ test "durable journal: upsert appends, tail reads, GC trims" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "jtest");
+    var cs = try ContentSet.open(alloc, dir);
     defer cs.close();
     try std.testing.expectEqual(@as(u64, 0), cs.journal_seq);
     try std.testing.expectEqual(@as(u64, 0), cs.journalCount());
@@ -1650,7 +1693,7 @@ test "durable journal: chunked tail, early stop, first/diffable" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "jchunk");
+    var cs = try ContentSet.open(alloc, dir);
     defer cs.close();
     var i: u64 = 0;
     while (i < 10) : (i += 1) {
@@ -1714,7 +1757,7 @@ test "journal tail is readable while a write txn is pending" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "jpend");
+    var cs = try ContentSet.open(alloc, dir);
     defer cs.close();
     var i: u64 = 0;
     while (i < 8) : (i += 1) {
@@ -1755,7 +1798,7 @@ test "journal tail from a mid-range watermark (daemon RESYNC shape)" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "jscale");
+    var cs = try ContentSet.open(alloc, dir);
     defer cs.close();
     var i: u64 = 0;
     // Seed: 300 committed.
@@ -1802,7 +1845,7 @@ test "journal committed head trails uncommitted appends (serve window)" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "jcommit");
+    var cs = try ContentSet.open(alloc, dir);
     defer cs.close();
     var i: u64 = 0;
     while (i < 5) : (i += 1) {
@@ -1831,6 +1874,49 @@ test "journal committed head trails uncommitted appends (serve window)" {
     try std.testing.expect(cs.journalDiffable(7));
 }
 
+test "a node ID lasts as long as its state directory" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpStateDir(alloc, &tmp);
+    defer alloc.free(dir);
+
+    var cs = try ContentSet.open(alloc, dir);
+    const id = cs.local_origin;
+    try std.testing.expect(id != 0);
+    try std.testing.expect(!cs.joined);
+    try cs.setJoined();
+    // The ID is durable before the first version is issued.
+    cs.abortAndClose();
+
+    cs = try ContentSet.open(alloc, dir);
+    try std.testing.expectEqual(id, cs.local_origin);
+    try std.testing.expect(cs.joined);
+    try cs.setJournalWm(0xcafe, 7);
+    cs.close();
+
+    // Blank state is a new copy: new ID, not joined, no peer watermarks.
+    try tmp.dir.deleteTree(db_dir);
+    cs = try ContentSet.open(alloc, dir);
+    const blank_id = cs.local_origin;
+    try std.testing.expect(blank_id != id and blank_id != 0);
+    try std.testing.expect(!cs.joined);
+    try cs.setJoined();
+    try cs.setJournalWm(0xcafe, 7);
+    try cs.upsert("a", .{ .ver = cs.nextVersion() });
+    cs.close();
+
+    // So is a rebuilt one.
+    try tmp.dir.writeFile(.{ .sub_path = db_dir ++ "/data.mdb", .data = "not an lmdb file" });
+    cs = try ContentSet.open(alloc, dir);
+    defer cs.close();
+    try std.testing.expect(cs.local_origin != blank_id and cs.local_origin != 0);
+    try std.testing.expect(!cs.joined);
+    try std.testing.expectEqual(@as(u64, 0), cs.journalWm(0xcafe));
+    try std.testing.expectEqual(@as(u64, 0), cs.journalHead());
+    try std.testing.expectEqual(@as(u32, 0), cs.map.count());
+}
+
 test "peer watermarks persist across close/reopen" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1838,7 +1924,7 @@ test "peer watermarks persist across close/reopen" {
     const dir = try tmpStateDir(alloc, &tmp);
     defer alloc.free(dir);
 
-    var cs = try ContentSet.open(alloc, dir, "wmtest");
+    var cs = try ContentSet.open(alloc, dir);
     try std.testing.expectEqual(@as(u64, 0), cs.journalWm(0xdeadbeef));
     try cs.setJournalWm(0xdeadbeef, 64);
     try cs.setJournalWm(0xcafe, 7);
@@ -1847,7 +1933,7 @@ test "peer watermarks persist across close/reopen" {
     try std.testing.expectEqual(@as(u64, 64), cs.journalWm(0xdeadbeef));
     cs.close();
 
-    var cs2 = try ContentSet.open(alloc, dir, "wmtest");
+    var cs2 = try ContentSet.open(alloc, dir);
     defer cs2.close();
     try std.testing.expectEqual(@as(u64, 64), cs2.journalWm(0xdeadbeef));
     try std.testing.expectEqual(@as(u64, 7), cs2.journalWm(0xcafe));
@@ -1862,7 +1948,7 @@ test "durable journal: seq survives close + reopen" {
     defer alloc.free(dir);
 
     {
-        var cs = try ContentSet.open(alloc, dir, "jtest2");
+        var cs = try ContentSet.open(alloc, dir);
         try cs.upsert("x.txt", .{ .ver = .{ .origin = 0xcc, .seq = 1 }, .size = 5, .sha256 = [_]u8{9} ** 32 });
         try cs.flush();
         try std.testing.expectEqual(@as(u64, 1), cs.journal_seq);
@@ -1870,7 +1956,7 @@ test "durable journal: seq survives close + reopen" {
     }
     // Reopen: journal_seq must resume from the persisted value.
     {
-        var cs = try ContentSet.open(alloc, dir, "jtest2");
+        var cs = try ContentSet.open(alloc, dir);
         defer cs.close();
         try std.testing.expectEqual(@as(u64, 1), cs.journal_seq);
         // New upsert gets seq 2, not 1.

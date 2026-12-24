@@ -1,9 +1,10 @@
 //! brfsd — BrFS replication daemon.
 //!
-//! Thin entry point: config, PSK, device setup, then the daemon core
+//! Thin entry point: config, device setup, then the daemon core
 //! (daemon.zig): one kqueue loop + one drainer thread owning the ring pop.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const config = @import("config.zig");
 const events = @import("events.zig");
@@ -11,9 +12,12 @@ const daemon = @import("daemon.zig");
 
 const default_config_path = "/usr/local/etc/brfs.conf";
 
+const plaintext = @import("build_options").plaintext;
+
+var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
+
 pub fn main() !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
-    const alloc = gpa_state.allocator();
+    const alloc = if (builtin.mode == .Debug) debug_allocator.allocator() else std.heap.smp_allocator;
 
     // Block process-directed signals BEFORE any thread spawns: the kernel
     // delivers a process signal to ANY thread not masking it, and the
@@ -48,8 +52,12 @@ pub fn main() !void {
                 "\n" ++
                 "Options:\n" ++
                 "  --config=PATH   Config file (default: " ++ default_config_path ++ ")\n" ++
+                "  --version       Show the version\n" ++
                 "  --help          Show this help\n";
             _ = posix.write(1, help) catch {};
+            return;
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            _ = posix.write(1, "brfsd " ++ daemon.version_text ++ "\n") catch {};
             return;
         }
     }
@@ -58,24 +66,11 @@ pub fn main() !void {
         daemon.log(.err, "cannot load config {s}", .{config_path});
         return error.ConfigFailed;
     };
-    daemon.log(.info, "node_id={s} path={s} peers={d} primary={}", .{
-        cfg.node_id, cfg.replicated_path, cfg.num_peers, cfg.primary,
+    daemon.log(.info, "brfsd {s} name={s} path={s} peers={d}", .{
+        daemon.version_text, cfg.name, cfg.replicated_path, cfg.num_peers,
     });
-
-    var psk: []const u8 = "";
-    var psk_buf: []u8 = &.{};
-    defer if (psk_buf.len > 0) alloc.free(psk_buf);
-    if (cfg.psk_file.len > 0) {
-        psk_buf = std.fs.cwd().readFileAlloc(alloc, cfg.psk_file, 4096) catch |err| {
-            daemon.log(.err, "cannot read psk_file {s}: {s}", .{ cfg.psk_file, @errorName(err) });
-            return error.PskFailed;
-        };
-        psk = std.mem.trim(u8, psk_buf, " \t\r\n");
-        if (psk.len == 0) {
-            daemon.log(.err, "psk_file {s} is empty", .{cfg.psk_file});
-            return error.PskFailed;
-        }
-    }
+    if (plaintext)
+        daemon.log(.warn, "PLAINTEXT BUILD: peers are neither authenticated nor encrypted; lab use only", .{});
 
     const dev_fd = events.openDevice() catch |err| {
         daemon.log(.err, "cannot open {s}: {s} (is brfs.ko loaded? stale brfsd?)", .{
@@ -99,7 +94,7 @@ pub fn main() !void {
     fl = std.c.fcntl(pfds[1], 3, @as(c_int, 0));
     _ = std.c.fcntl(pfds[1], 4, fl | @as(c_int, 0x0004));
 
-    var d = try daemon.Daemon.init(alloc, &cfg, psk, dev_fd, pfds[0], pfds[1]);
+    var d = try daemon.Daemon.init(alloc, &cfg, dev_fd, pfds[0], pfds[1]);
     d.cfg_path = config_path; // SIGHUP reload (gap #19)
 
     const drainer = try std.Thread.spawn(.{}, daemon.drainerEntry, .{ dev_fd, &d.evq });
@@ -122,4 +117,7 @@ test {
     std.testing.refAllDecls(@import("daemon.zig"));
     std.testing.refAllDecls(@import("tls.zig"));
     std.testing.refAllDecls(@import("guard.zig"));
+    std.testing.refAllDecls(@import("members.zig"));
+    std.testing.refAllDecls(@import("offload.zig"));
+    std.testing.refAllDecls(@import("testpki.zig"));
 }

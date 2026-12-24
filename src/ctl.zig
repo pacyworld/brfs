@@ -28,6 +28,9 @@ pub const Command = union(enum) {
     /// On-demand GC pass (tombstones + journal) — the hourly timerPass
     /// pass triggered by hand (D35 rig tests + operator use).
     gc,
+    /// Start a new mesh from this node's tree.  Every other node joins by
+    /// pulling the records of a node that has joined.
+    seed,
     conflicts_list,
     /// Restore a conflicts/ entry into the tree (joins as fresh local
     /// content — the tap announces it like any local create).
@@ -59,6 +62,7 @@ pub fn parseCommand(line: []const u8) Command {
     if (eq(u8, verb, "journal")) return .journal;
     if (eq(u8, verb, "resync")) return .resync;
     if (eq(u8, verb, "gc")) return .gc;
+    if (eq(u8, verb, "seed")) return .seed;
     if (eq(u8, verb, "conflicts")) {
         const sub = arg orelse return .conflicts_list;
         if (eq(u8, sub, "list")) return .conflicts_list;
@@ -114,6 +118,7 @@ test "parseCommand matrix" {
     try t.expect(parseCommand("journal") == .journal);
     try t.expect(parseCommand("resync") == .resync);
     try t.expect(parseCommand("gc") == .gc);
+    try t.expect(parseCommand("seed") == .seed);
     try t.expect(parseCommand("conflicts") == .conflicts_list);
     try t.expect(parseCommand("conflicts list") == .conflicts_list);
     try t.expect(parseCommand("  conflicts   prune \t\r\n") == .conflicts_prune);

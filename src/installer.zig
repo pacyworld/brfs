@@ -94,8 +94,8 @@ pub const CompleteJob = struct {
     /// core loop.
     fileid: u64,
     gen: u64,
-    /// Serving node's id for the FETCH_ACK (advisory; owned).
-    ack_peer: ?[]u8 = null,
+    /// Serving node's ID for the FETCH_ACK (advisory; 0 = nobody to tell).
+    ack_peer: u64 = 0,
     /// Conflict name the divergent destination was quarantined to
     /// (owned; set by finishComplete).  The daemon needs it to restore
     /// the winner's content when a superseded install is reverted.
