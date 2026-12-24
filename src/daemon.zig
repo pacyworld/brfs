@@ -816,8 +816,9 @@ pub const Daemon = struct {
 
     fn dropPeer(self: *Daemon, p: *Peer, now_ms: i64, why: []const u8) void {
         if (p.state == .closed) return;
-        log(.warn, "peer {s} dropped: {s} ({s} fd={d})", .{
-            p.name(), why, if (p.outbound) "outbound" else "inbound", p.fd,
+        var abuf: [64]u8 = undefined;
+        log(.warn, "peer {s} dropped: {s} ({s} {s})", .{
+            p.name(), why, if (p.outbound) "outbound" else "inbound", p.remoteText(&abuf),
         });
         if (p.fd >= 0) self.purgeChanges(p.fd);
         p.disconnected(now_ms);
@@ -4170,10 +4171,6 @@ pub const Daemon = struct {
     fn ctlPeers(self: *Daemon, out: *std.ArrayList(u8)) void {
         for (self.peers.items) |p| {
             var abuf: [64]u8 = undefined;
-            const addr_s: []const u8 = if (p.outbound and p.addr_next > 0)
-                std.fmt.bufPrint(&abuf, "{f}", .{p.addrs.items[p.addr_next - 1]}) catch "?"
-            else
-                "-";
             // D35 ack-horizon claim this member last made about us.
             var cbuf: [24]u8 = undefined;
             const claim: ?u64 = if (p.member) |m| m.claim else null;
@@ -4186,7 +4183,7 @@ pub const Daemon = struct {
                 p.name(),
                 @tagName(p.state),
                 if (p.outbound) "outbound" else "inbound",
-                addr_s,
+                p.remoteText(&abuf),
                 p.wbuf.items.len,
                 claim_s,
                 p.node_id,
@@ -4573,6 +4570,9 @@ test "a stranger gets no HELLO, a deadline and a limited number of slots" {
     defer for (fds) |fd| posix.close(fd);
     settle(&.{a}, 50);
     try testing.expectEqual(max_unauthenticated, a.d.unauthenticatedCount());
+    var abuf: [64]u8 = undefined;
+    const last = a.d.peers.getLast();
+    try testing.expect(std.mem.startsWith(u8, last.remoteText(&abuf), "127.0.0.1:"));
 
     const late = peer_mod.nowMs() + peer_mod.auth_timeout_ms;
     a.d.dropLatePeers(late - 5_000);

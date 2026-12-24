@@ -83,6 +83,8 @@ pub const Peer = struct {
     addrs: offload.Addrs = .{},
     addr_next: usize = 0,
     resolving: bool = false,
+    /// Inbound: where the connection came from.
+    from: ?std.net.Address = null,
     rbuf: std.ArrayList(u8) = .empty,
     wbuf: std.ArrayList(u8) = .empty,
     violations: u32 = 0, // path-validation strikes; demote threshold
@@ -225,6 +227,17 @@ pub const Peer = struct {
         return m.name;
     }
 
+    /// The other end's address as text; "-" while there is none.
+    pub fn remoteText(self: *const Peer, buf: *[64]u8) []const u8 {
+        const addr = if (!self.outbound)
+            self.from orelse return "-"
+        else if (self.addr_next > 0)
+            self.addrs.items[self.addr_next - 1]
+        else
+            return "-";
+        return std.fmt.bufPrint(buf, "{f}", .{addr}) catch "?";
+    }
+
     /// Begin a non-blocking dial of the next address.  Returns the fd to
     /// register (EVFILT_WRITE for connect completion).
     pub fn dial(self: *Peer, now_ms: i64) !posix.fd_t {
@@ -254,6 +267,10 @@ pub const Peer = struct {
         self.outbound = false;
         self.state = .handshake;
         self.deadline_ms = now_ms + auth_timeout_ms;
+        var addr: std.net.Address = undefined;
+        var len: posix.socklen_t = @sizeOf(std.net.Address);
+        // Fails when the other end is already gone; it is only for the log.
+        self.from = if (posix.getpeername(fd, &addr.any, &len)) |_| addr else |_| null;
     }
 
     /// Start TLS on a connected socket.  The daemon calls tlsHandshake()
