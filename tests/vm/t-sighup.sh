@@ -33,6 +33,7 @@ sleep 8
 for ip in $A $B $C; do
 	CTL $ip started || { fail "brfsd start on $ip"; CTL $ip log 8; }
 done
+CTL $A seed || fail "seed on a"
 
 note "SIGHUP reload (nohup-supervised)"
 R $A "doas cp /tmp/brfs.conf /tmp/brfs.conf.sighup-bak && doas sh -c 'echo rate_limit = 12345 >> /tmp/brfs.conf'"
@@ -62,7 +63,8 @@ note "metrics surface"
 m=$(R $A "doas /tmp/brfsctl metrics")
 echo "$m" | grep -q "^brfs_kmod_events " || fail "metrics: kmod counters missing"
 echo "$m" | grep -q 'brfs_records{node="a",state="live"}' || fail "metrics: records missing"
-echo "$m" | grep -q "^brfs_member_vector_lag" || fail "metrics: vector lag missing"
+echo "$m" | grep -q "^brfs_member_ack_wm{" || fail "metrics: member claims missing"
+echo "$m" | grep -q "^brfs_joined{.*} 1$" || fail "metrics: joined missing"
 echo "$m" | grep -q 'brfs_massdelete_latched{node="a"} 0' || fail "metrics: guard gauge missing"
 [ $fails -eq 0 ] && ok "metrics exposition"
 

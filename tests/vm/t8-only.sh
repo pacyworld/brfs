@@ -21,6 +21,7 @@ echo "== reset"
 for ip in $A $B $C; do CTL "$ip" reset; done
 for ip in $A $B $C; do CTL "$ip" start; done
 sleep 8
+CTL $A seed || { echo "FAIL: seed on a"; exit 1; }
 
 R $A "echo warm > $TREE/warm.txt"
 sleep 3

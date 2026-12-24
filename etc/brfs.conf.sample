@@ -3,50 +3,44 @@
 # One source of truth for this node. The kernel module never reads this
 # file; brfsd pushes what brfs.ko needs via ioctl at startup.
 
-# Unique identifier for this node in the replication group. Used as the
-# LWW tiebreak: conflicts resolve by (version, node_id).
-node_id = "node-a"
+# This node's host name, as the other nodes list it in 'peers'. The
+# certificate in tls_cert must carry it as a DNS subjectAltName.
+name = "node-a.example.net"
 
 # The replicated folder: an ordinary local tree (UFS2 or ZFS). No new
 # mount point; every member holds a full local copy.
 replicated_path = "/data/replicated"
 
-# Daemon state: content set, staging area, conflict quarantine.
-# staging/ MUST be on the same filesystem as replicated_path (atomic
-# rename requirement) and MUST NOT be inside replicated_path (a watched
-# staging dir is a self-echo storm). A sibling directory on the same
-# filesystem is the canonical layout:
+# Daemon state: node ID, content set, staging area, conflict quarantine.
+# Never copy it to another node. staging/ MUST be on the same filesystem
+# as replicated_path (atomic rename requirement) and MUST NOT be inside
+# replicated_path (a watched staging dir is a self-echo storm). A sibling
+# directory on the same filesystem is the canonical layout:
 state_dir = "/data/.brfs"
 
-# Peer listener for the replication protocol (framed binary, PSK in HELLO).
+# Listener for the other nodes.
 listen = "0.0.0.0:4590"
 
-# Full mesh: every other member of the group.
+# Full mesh: every other member of the group, as "name:port". The name is
+# used for DNS, the TLSA lookup and the certificate check; IP addresses are
+# refused. SIGHUP adds and removes peers.
 peers = [
-    "10.66.0.12:4590",
-    "10.66.0.13:4590",
+    "node-b.example.net:4590",
+    "node-c.example.net:4590",
 ]
 
-# Pre-shared key for the POC HELLO handshake. When TLS is configured the
-# PSK still runs over the encrypted channel (defense in depth).
-psk_file = "/usr/local/etc/brfs.psk"
+# Mutual TLS 1.3. Every node dials and accepts, so its certificate must
+# allow both serverAuth and clientAuth. tls_cert is a PEM chain, leaf
+# first. SIGHUP loads renewed files.
+tls_cert = "/usr/local/etc/brfs/node.crt"
+tls_key = "/usr/local/etc/brfs/node.key"
 
-# TLS/mTLS for all peer connections (TLS 1.3 minimum, DANE TLSA-first
-# validation with the local trust store as fallback). Without these,
-# peers fall back to plain TCP + PSK (air-gapped mode).
-# tls_cert = "/usr/local/etc/brfs/node.crt"
-# tls_key = "/usr/local/etc/brfs/node.key"
-# tls_ca = "/usr/local/etc/brfs/ca.crt"
+# CA for nodes without usable TLSA records. Unset: the system trust store.
+tls_ca = "/usr/local/etc/brfs/ca.crt"
 
-# KTLS offload (default true): kernel handles symmetric TLS crypto after
-# the handshake. Set false to force userspace crypto (debugging escape
-# hatch).
+# Let the kernel encrypt and decrypt after the handshake (default true).
+# false keeps that work in brfsd; connections are encrypted either way.
 # tls_ktls = false
-
-# Initial seed (gap #8): exactly one node starts with primary = true; it
-# treats its local tree as authoritative. Every other member starts with
-# an empty content set and pulls via RESYNC before announcing anything.
-primary = false
 
 # Outbound transfer cap in bytes/sec per peer conn (credit bucket,
 # 1s of rate capacity); 0 = unlimited. SIGHUP-reloadable.
@@ -57,17 +51,17 @@ rate_limit = 0
 # SIGHUP-reloadable.
 # fetch_window = 8388608
 
-# RDC deltas (D37): files at or above rdc_min bytes replicate as a chunk
-# manifest — chunks this node already holds anywhere in its tree are
+# RDC deltas: files at or above rdc_min bytes replicate as a chunk
+# manifest. Chunks this node already holds anywhere in its tree are
 # copied locally (verified on read); only missing bytes cross the wire
 # as literal ranges through the ordinary pipelined fetch window. rdc =
 # false disables manifest mode (whole-file pulls). Both SIGHUP-reloadable.
 # rdc = true
 # rdc_min = 65536
 
-# Event classes to drop at intake (gap #11, selective filtering). The
-# kernel tap is emit-all by design; filtering happens in the daemon.
-# Dropped content classes are recovered by the scan floor, NOT in real
-# time — use this to shed noisy classes (attrib = mode/mtime churn), not
-# for content filtering. "overflow" is never droppable. Restart to change.
+# Event classes to drop at intake. The kernel tap is emit-all by design;
+# filtering happens in the daemon. Dropped content classes are recovered
+# by the scan floor, NOT in real time: use this to shed noisy classes
+# (attrib = mode/mtime churn), not for content filtering. "overflow" is
+# never droppable. Restart to change.
 # events_drop = ["attrib"]

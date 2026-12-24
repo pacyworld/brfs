@@ -1,7 +1,7 @@
 #!/bin/sh
 # tap-smoke.sh — P0.2 tap smoke battery, run INSIDE a brfs test VM.
 #
-# Expects: /tmp/kmod (built brfs.ko), /tmp/brfsd, /tmp/brfs-devtest.
+# Expects a node prepared by deploy-rig.sh.
 # Verifies: ring delivery of real fs events for every op class, lazy
 # recursive dir flagging, cookie-paired renames, populated-dir import via
 # the deferred taskqueue walk, DELROOT silence, unload-veto, and the
@@ -39,10 +39,13 @@ echo old > "$TREE/pre/existing/file.txt"
 kldload "$KMOD"
 
 cat > "$CONF" <<EOF
-node_id = "smoke"
+name = "smoke"
 replicated_path = "$TREE"
 state_dir = "/var/db/brfs"
-peers = ["127.0.0.1:4590"]
+peers = ["nobody.invalid:4590"]
+tls_cert = "/tmp/brfs-node.pem"
+tls_key = "/tmp/brfs-node.key"
+tls_ca = "/tmp/brfs-ca.pem"
 EOF
 : > "$LOG"
 $BRFSD --config="$CONF" > "$LOG" 2>&1 &

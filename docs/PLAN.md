@@ -19,7 +19,7 @@ Driver use case: replace cdn-sync.sh (rsync+lockf cron hack) for Pacy World CDN 
    v1 membership = static config, no consensus needed anywhere.
    Raft-for-membership deferred post-POC.
 2. **Minimum hosts: 2 members, NO quorum.** Design N-member full-mesh; POC on 3 VMs.
-3. **Conflicts: LWW (ver, node_id) tiebreak + QUARANTINE** — loser moved to
+3. **Conflicts: LWW (ver, node ID) tiebreak + QUARANTINE** — loser moved to
    /var/db/brfs/conflicts/ (ConflictAndDeleted analog, OUTSIDE the replicated
    tree). Supersedes v0.3 "loser dropped in POC".
 4. **brfs.ko is REQUIRED — single change-feed backend.** No inotify runtime
@@ -114,14 +114,29 @@ Driver use case: replace cdn-sync.sh (rsync+lockf cron hack) for Pacy World CDN 
   LMDB is the write-through durable store under state_dir/csdb),
   journal.zig (per-path coalescing), protocol.zig (mutation-tested codec,
   securemilter-lib pattern), peer.zig/server.zig (full mesh,
-  retries/backoff, PSK-in-HELLO POC, TLS/mTLS Phase 2), installer.zig (staging +
+  retries/backoff), tls.zig (mutual TLS, DANE first), members.zig (who is
+  in the mesh), offload.zig (DNS lookups, certificate loading), installer.zig (staging +
   atomic rename + echo suppression + quarantine), resync.zig, config.zig
   (UCL via base-system privateucl, sole consumer), ctl.zig (brfsd.sock
   server).
 
-## Protocol (POC, full mesh, trusted LAN, PSK)
+## Scale model
 
-Framed binary length-prefixed: HELLO(node_id, version, psk),
+Status against the house scale rules. "Gap" means the rule is not met.
+
+| Question | Answer |
+|---|---|
+| Execution model | **Gap.** One event loop runs the protocol, the content set and all peer connections. A drainer thread reads the kernel ring, one completion worker hashes, fsyncs and installs, four offload threads do DNS and certificate loading. A multi-loop model is not designed yet. |
+| Blocking or CPU-heavy work on the loop | **Gap.** LMDB commits, tree scans, SHA-256 of received chunks and TLS handshakes run on the loop. With `tls_ktls = false`, or when the kernel declines, so does the bulk encryption. DNS, certificate loading, fsync and whole-file hashing do not. |
+| Connections | At most 16 members, one connection each, plus at most 32 that are not verified yet. A full mesh is not a many-clients server; the load is bytes and file changes, not connections. |
+| Many requests per connection | Yes. Fetches are pipelined (`fetch_window`) and replies carry path and version. |
+| Bounded queues, backpressure | Per-peer send queues are capped and a saturated peer is dropped. Ring overflow falls back to a rescan. |
+| Beyond one host | Every member holds a full copy and serves reads locally. Writes reach every member, so write load does not shrink with more nodes. |
+| Measured | tests/vm/t-overhead.sh and the WAN track. **Gap:** no load generator with written throughput targets. |
+
+## Protocol (full mesh, mutual TLS)
+
+Framed binary length-prefixed: HELLO(version, node ID, name),
 ANNOUNCE(path, op, size, mtime, sha256, ver), FETCH_REQ/DATA/ACK,
 TOMBSTONE(path, ver), RESYNC_REQ/ENTRY, MOVE_FROM/MOVE_TO(cookie) rename
 pairs. All ops idempotent. See docs/protocol.md.
@@ -130,7 +145,7 @@ pairs. All ops idempotent. See docs/protocol.md.
 
 1. Atomic install (staging + rename(2), same-fs verified at startup).
 2. Idempotent everything.
-3. LWW (ver, node_id), loser → quarantine, ≤1 generation divergence.
+3. LWW (ver, node ID), loser → quarantine, ≤1 generation divergence.
 4. Per-path coalescing.
 5. Per-path monotonic ordering (older dropped, newer queued).
 6. Self-echo suppression (installer's rename never re-announces — T7).
@@ -289,12 +304,9 @@ pairs. All ops idempotent. See docs/protocol.md.
   PLUS (promoted 2026-08-24, user): **TLS/mTLS between nodes** — rationale:
   (a) users will run BrFS across the public internet regardless of the
   LAN-only intent; (b) compliance regimes require encryption of all data in
-  motion, including LANs/VPNs.  Design constraints: house DANE-first rule
-  (TLSA validation primary, local CA trust store fallback, DNSSEC ignored);
-  certs from the Pacy World CA (OpenBao-issued); nonblocking-socket TLS via
-  OpenSSL/LibreSSL memory-BIO pairs into the existing kqueue core (no
-  blocking I/O threads); PSK mode kept as a config fallback for air-gapped
-  rigs.  Also: WAN/chaos test track (see test matrix).
+  motion, including LANs/VPNs.  Mutual TLS is the only transport of a normal
+  build; docs/protocol.md has the rules.  Also: WAN/chaos test track (see
+  test matrix).
 - Phase 3 (underway):
   **Durable per-volume journal DONE 2026-09-07** (0473a03): LMDB-backed
   append-only change log in the same env as the content set.  Every
@@ -450,15 +462,13 @@ pairs. All ops idempotent. See docs/protocol.md.
     bypass window (the re-derived storm would re-trip on its own
     threshold) + schedules the rescan that converges an intentional
     delete.  Rig test: t-guard.sh.
-  - #19 SIGHUP runtime reconfig: reloads PSK (re-read from psk_file, new
-    handshakes only), adds NEW peers (outbound dials; removals need a
-    restart), rate_limit value; identity/topology/TLS changes log a
-    warning and keep running values.  Rig-proven under nohup
-    supervision: signals are now blocked process-wide in main() BEFORE
-    any thread spawns and SIGHUP's disposition is reset from SIG_IGN —
+  - #19 SIGHUP runtime reconfig: peers are added and removed, the
+    certificate, key and CA are reloaded, and the transfer settings
+    change; name, paths, listen and events_drop log a warning and keep
+    running values.  Signals are blocked process-wide in main() BEFORE
+    any thread spawns and SIGHUP's disposition is reset from SIG_IGN:
     EVFILT_SIGNAL never reports an ignored signal, and a process signal
-    lands on ANY unmasked thread (the drainer/completion threads
-    inherited the unblocked mask and the process died silently).
+    lands on ANY unmasked thread.
     Rig test: t-sighup.sh.
   - #10 fetch source selection: the announce/resync source is tried
     first; a NACK-missing for the CURRENT attempt falls back to another
@@ -486,7 +496,7 @@ pairs. All ops idempotent. See docs/protocol.md.
     vectors (superseded by D35 — vectors went permanently empty in
     Phase 3b).  Now: every member's claimed applied watermark for OUR
     journal (RESYNC_REQ.journal_wm + WM_ECHO) is recorded
-    (resync.ClaimSlot table, keyed by fnv1a64(node_id)); a tombstone is
+    (members.Table, one claim per configured member); a tombstone is
     GC-collectable when TTL-expired OR covered by every configured peer's
     claim (early collection on a healthy mesh; a member never heard from
     keeps TTL as the only bound).
@@ -512,8 +522,7 @@ T1 create, T2 modify, T3 delete, T4 nested dirs, T5 concurrent same-file
 T8 kill -9 mid-FETCH, T9 kmod load→T1–T8→unload→reload, T10 rename pairs
 converge (no delete+create artifacts), T11 event fidelity vs dtrace oracle +
 ring overflow→rescan. All repeated with mid-test daemon restarts.
-Out of POC scope: deltas, durable journal, sync mode, auth beyond PSK,
-ACL/symlink/device propagation, >3 nodes, WAN.
+Out of POC scope: deltas, durable journal, sync mode, ACL/symlink/device propagation, >3 nodes, WAN.
 
 ### WAN / chaos track (added 2026-08-24, user; **DONE 2026-08-29**)
 

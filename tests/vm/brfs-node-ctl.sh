@@ -29,6 +29,9 @@ reset)
 	doas mkdir -p "$TREE"
 	doas chown admin "$TREE"
 	;;
+seed) # start a new mesh from this node (after reset + start)
+	doas /tmp/brfsctl seed
+	;;
 started)
 	doas grep -q "watch root registered" "$LOG"
 	;;
@@ -44,7 +47,7 @@ conflicts) # conflicts <substr...> -> count
 	doas ls "$STATE/conflicts/" 2>/dev/null | grep -cF "$*" || true
 	;;
 *)
-	echo "usage: $0 start|stop|kill9|reset|started|log [n]|logcount pat|conflicts pat" >&2
+	echo "usage: $0 start|stop|kill9|reset|seed|started|log [n]|logcount pat|conflicts pat" >&2
 	exit 2
 	;;
 esac

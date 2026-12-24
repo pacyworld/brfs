@@ -2,9 +2,7 @@
 # t12-t20-phase2.sh — Phase 2 verification tests T12-T20, run on the
 # HOST (freebsd-dev1) driving the brfs-a/b/c bhyve rig over ssh.
 #
-# Expects per node: /tmp/brfsd, /tmp/brfsctl, /tmp/brfs.conf,
-# /tmp/brfs.psk, /tmp/brfs-node-ctl.sh (guest-side helper), brfs.ko
-# loaded, admin ssh + doas nopass, TLS certs deployed.
+# Expects nodes prepared by deploy-rig.sh, admin ssh + doas nopass.
 #
 #   T12 populated-subtree dir rename replication + empty dir coverage
 #   T13 >1GB file + 500 small files throughput
@@ -90,6 +88,7 @@ reset_all() {
 	for ip in $A $B $C; do
 		CTL "$ip" started || { fail "brfsd start on $ip"; CTL "$ip" log 8; }
 	done
+	CTL $A seed || fail "seed on a"
 }
 
 reset_ab() {
@@ -101,6 +100,7 @@ reset_ab() {
 	for ip in $A $B; do
 		CTL "$ip" started || { fail "brfsd start on $ip"; CTL "$ip" log 8; }
 	done
+	CTL $A seed || fail "seed on a"
 }
 
 should_run() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }
@@ -271,32 +271,45 @@ fi
 # ----------------------------------------------------------------- T16
 if should_run t16; then
 reset_all
-note "T16 hostile peer / fuzz (unauthenticated TLS, raw garbage, path traversal)"
+note "T16 hostile peer / fuzz (refused certificates, raw garbage, connection storm)"
 
-# With TLS enabled, the daemon rejects:
-# 1. Raw TCP (no TLS handshake) — connection dropped
-# 2. TLS without a valid client cert (mTLS rejection)
-# 3. Post-handshake: hostile paths in protocol messages
-#    (path validation is exercised by unit tests; this rig test proves
-#     the daemon stays alive under abuse and replication continues.)
-#
-# Without TLS, the same attacks would exercise the framing layer directly.
-# Either way the daemon must: not crash, not write outside tree, keep serving.
+# Every attack on B must be refused for its own reason, found in B's log.
+# Hostile paths inside protocol messages are covered by the unit tests.
+# Throughout, B must stay up, write nothing outside the tree and replicate.
 
 t16_ok=1
 BPORT=4590
 
-# 1. Raw TCP garbage (no TLS handshake) — daemon must drop, not crash
+attack() { # attack <what> <expected log text> <s_client arguments>
+	before=$(CTL $B "logcount $2")
+	R $A "cd /tmp/brfs-hostile && (sleep 1; echo garbagegarbage; sleep 1) | openssl s_client -connect $B:$BPORT -quiet $3 >/dev/null 2>&1" || true
+	after=$(CTL $B "logcount $2")
+	if [ "$after" -gt "$before" ]; then
+		note "  T16 refused: $1"
+	else
+		t16_ok=0; fail "T16 $1: no \"$2\" in B's log"
+	fi
+}
+
+cert() { echo "-cert $1.pem -key $1.key -cert_chain $1.pem"; }
+
+if R $B "doas /tmp/brfsctl status" | grep -q "^transport: mtls"; then
+	attack "no certificate" "peer did not return a certificate" ""
+	attack "TLS 1.2" "unsupported protocol" "-tls1_2 $(cert c)"
+	attack "member name signed by another CA" "self-signed certificate in certificate chain" "$(cert wrong-ca)"
+	attack "good CA, unknown name" "certificate names no configured member" "$(cert stranger)"
+	attack "client-only certificate" "certificate does not allow both serverAuth and clientAuth" "$(cert client-only)"
+	attack "server-only certificate" "certificate does not allow both serverAuth and clientAuth" "$(cert server-only)"
+	attack "a member sending garbage" "FrameTooLarge" "$(cert c)"
+fi
+
+# Raw TCP garbage
 R $A "dd if=/dev/urandom bs=256 count=1 2>/dev/null | nc -w 2 $B $BPORT" || true
 sleep 2
 R $A "printf 'GET / HTTP/1.0\r\n\r\n' | nc -w 2 $B $BPORT" || true
 sleep 2
 
-# 2. TLS connection with wrong/self-signed cert (not signed by the POC CA)
-R $A "openssl s_client -connect $B:$BPORT -brief < /dev/null 2>/dev/null" || true
-sleep 2
-
-# 3. Rapid connection storm (10 connections in quick succession)
+# Rapid connection storm (10 connections in quick succession)
 R $A "for i in \$(jot 10); do (echo garbage | nc -w 1 $B $BPORT &); done; wait" || true
 sleep 3
 
@@ -311,10 +324,6 @@ R $A "echo post-fuzz > $TREE/t16-check.txt"
 want=$(sha_on $A $TREE/t16-check.txt)
 wait_file $B t16-check.txt "$want" 30 || { t16_ok=0; fail "T16 replication broken after fuzz"; }
 wait_file $C t16-check.txt "$want" 30 || { t16_ok=0; fail "T16 replication to C broken"; }
-
-# Check the daemon logged violations (connection errors / handshake failures)
-viol=$(CTL $B "logcount handshake" 2>/dev/null || echo "0")
-note "  T16: B logged $viol handshake-related entries"
 
 [ $t16_ok -eq 1 ] && ok "T16"
 fi

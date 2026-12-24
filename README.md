@@ -22,8 +22,11 @@ DFS Replication.
 
 - **CAP: AP** — multi-master, eventual consistency. No Raft in the data path.
 - **Minimum 2 members, no quorum.** Design for N; POC runs 3.
-- **Conflicts: last-writer-wins** by `(version, node_id)`; the losing version
+- **Conflicts: last-writer-wins** by `(version, node ID)`; the losing version
   is quarantined to `/var/db/brfs/conflicts/`, never silently dropped.
+- **Mutual TLS between nodes**, verified with DANE first and a CA otherwise.
+- **Nodes are known by host name.** Node IDs are generated and need no care,
+  so a replacement only needs the old name and a certificate for it.
 - **Change feed: `brfs.ko` only.** Native inotify (15.0+) rides the same VFS
   notification points but is a compat ABI, not a replication-grade feed —
   it is used here strictly as a test oracle.
@@ -46,6 +49,18 @@ make -C kmod          # builds kmod/brfs.ko
 zig build             # builds brfsd and brfsctl into zig-out/bin/
 zig build test        # unit tests
 ```
+
+`zig build -Dplaintext=true` builds a `brfsd` without TLS for closed labs. It
+does not encrypt or authenticate anything and cannot talk to a normal build.
+
+## Starting a mesh
+
+1. Give every node a certificate for its host name that allows both
+   `serverAuth` and `clientAuth`.
+2. Configure each node (`etc/brfs.conf.sample`) and start `brfsd`.
+3. Run `brfsctl seed` on one node. The others join by themselves.
+
+`man/man8/brfsd.8` describes how to replace, add and remove nodes.
 
 ## Status
 

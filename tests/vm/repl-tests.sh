@@ -2,9 +2,8 @@
 # repl-tests.sh — Phase 1 replication test matrix (T1-T8, T10), run on the
 # HOST (freebsd-dev1) driving the brfs-a/b/c bhyve rig over ssh.
 #
-# Expects per node: /tmp/brfsd, /tmp/brfs.conf, /tmp/brfs.psk,
-# /tmp/brfs-node-ctl.sh (guest-side helper, from tests/vm/), brfs.ko
-# loaded, admin ssh + doas nopass.  Daemons run as root via doas because
+# Expects nodes prepared by deploy-rig.sh, admin ssh + doas nopass.
+# Daemons run as root via doas because
 # /dev/brfs is a root cdev in POC.
 #
 #   T1 create propagates            T7  no self-echo loops
@@ -77,6 +76,7 @@ reset_all() {
 	for ip in $A $B $C; do
 		CTL "$ip" started || { fail "brfsd start on $ip"; CTL "$ip" log 8; }
 	done
+	CTL $A seed || fail "seed on a"
 }
 
 # ---------------------------------------------------------------- setup
@@ -168,7 +168,7 @@ fi
 # --------------------------------------------- ctl socket smoke (Phase 2)
 note "ctl socket: brfsctl status/peers/backlog/journal/resync/conflicts"
 ctl_ok=1
-R $A "doas /tmp/brfsctl status" | grep -q "node_id: a" || { ctl_ok=0; fail "ctl status"; }
+R $A "doas /tmp/brfsctl status" | grep -q "^name: a$" || { ctl_ok=0; fail "ctl status"; }
 ready_n=$(R $A "doas /tmp/brfsctl peers" | grep -c "	ready	")
 [ "$ready_n" = "2" ] || { ctl_ok=0; fail "ctl peers ready=$ready_n"; }
 R $A "doas /tmp/brfsctl backlog" | grep -q "journal pending:" || { ctl_ok=0; fail "ctl backlog"; }

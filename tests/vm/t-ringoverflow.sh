@@ -35,6 +35,7 @@ sleep 8
 for ip in $A $B $C; do
 	CTL $ip started || { fail "brfsd start on $ip"; CTL $ip log 8; }
 done
+CTL $A seed || fail "seed on a"
 
 # kill -9 A's daemon: no DELROOT at exit, so the tree stays flagged and
 # the ring keeps accumulating with no consumer.  (A clean stop would

@@ -76,6 +76,7 @@ reset_all() {
 	for ip in $A $B $C; do
 		R $ip "doas grep -q 'watch root registered' $LOG" || { fail "brfsd start on $ip"; R $ip "doas tail -8 $LOG"; }
 	done
+	R $A 'doas /tmp/brfsctl seed' || fail "seed on a"
 }
 
 treehash() {

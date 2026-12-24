@@ -134,34 +134,30 @@ gap #17 mass-delete guard covers). Defense (rig-proven by
 resolves in the caller's namespace and the kmod filters by fileid
 lineage), so a jail can only watch subtrees it can itself resolve.
 
-## Nonblocking TLS writes under backpressure (WAN rig finding, 2026-08-29)
+## Nonblocking TLS writes under backpressure
 
-The WAN/chaos track (T21) exposed two latent bugs in the TLS write path
-that only fire when a peer socket applies backpressure — invisible on
-LAN, fatal on WAN-class links:
+An `SSL_write` that returns `WANT_WRITE` must be repeated with the same
+bytes, pointer and length. With kernel TLS, OpenSSL keeps reading from the
+caller's buffer across the retry. A peer's send queue grows and moves, so
+it cannot be passed to `SSL_write` directly.
 
-1. **Missing partial-write modes (userspace TLS).** `SSL_write` on a
-   nonblocking socket that returns `WANT_WRITE` mid-buffer keeps internal
-   retry state pointing at the *caller's* buffer; the retry contract is
-   "identical arguments" unless the application opts out.  The peer wbuf
-   is a growable ArrayList — a `pushTo` append between attempts reallocs
-   it, the retry passed a moved pointer, and the TLS record stream
-   corrupted (bad record MAC → mutual conn drop every ~30 s).  Fix:
-   `SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER`
-   on the context, making `SSL_write` consume-and-report like write(2).
-2. **KTLS retained-pointer EFAULT.** With KTLS active, the kernel keeps
-   the caller's buffer pointer across a `WANT_WRITE` interruption and
-   reads from it on retry — a wbuf realloc between attempts unmapped the
-   old huge pages and the kernel write faulted (`SSL_ERROR_SYSCALL` /
-   EFAULT).  Fix: TLS writes go through a per-peer 64 KiB bounce buffer
-   that is allocated once and never moves (`peer.zig` writeReady), so
-   every retry presents an identical, always-valid pointer+len.  The
-   memcpy cost is small next to the crypto the kernel performs.
+Each peer therefore copies the next up to 64 KiB into a buffer that is
+allocated once and never moves, and repeats exactly that write until it
+succeeds (`Peer.writeTls`). The copy is cheap next to the encryption.
 
-Also shipped: `tls_ktls = false` config escape hatch (forces userspace
-TLS crypto), and OpenSSL error detail is now logged on TLS read/write
-failures (the drops above were opaque "write failed" without it).
+`SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER` is not an alternative: before OpenSSL
+3.5.7 it silently corrupts the stream when kernel TLS is active.
+`SSL_MODE_ENABLE_PARTIAL_WRITE` is set.
 
-Rig proof matrix (12-file 1 MiB burst under ~60 ms dummynet/ng_pipe
-delay): pre-fix plain TCP clean, TLS (either kind) flap-loop; post-fix
-all transports clean, zero stalls.  LAN regression battery unchanged.
+This only shows on links that apply backpressure, so test it on a delayed
+link (tests/vm/t21-t24-wan.sh), not only on a LAN.
+
+## Why nodes have a name and an ID
+
+Versions and watermarks need an identifier that is never reused: a
+replacement node that continued its predecessor's sequence numbers from
+zero would lose every conflict and miss changes. Host names have to be
+reusable, or replacing a node would mean editing every other node.
+
+So the ID belongs to the state_dir and is generated with it, and
+everything an operator touches uses the name.

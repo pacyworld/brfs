@@ -42,20 +42,20 @@ LOG=/tmp/brfsd-rmtest.log
 TU_start() {
 	R "doas pkill -f 'brfsd.*brfs-rmtest' 2>/dev/null; sleep 1; doas rm -f $LOG; doas sh -c 'nohup /tmp/brfsd --config=$CONF > $LOG 2>&1 &'"
 	sleep 4
+	R "doas /tmp/brfsctl seed" >/dev/null # refused once the state_dir has joined
 	TULOG "watch root registered"
 }
 
 cleanup() {
-	R "doas pkill -f 'brfsd.*brfs-rmtest' 2>/dev/null; sleep 1; doas rm -rf $TREE $STATE $CONF /tmp/brfs-rmtest.psk $LOG; sh /tmp/brfs-node-ctl.sh start" >/dev/null 2>&1
+	R "doas pkill -f 'brfsd.*brfs-rmtest' 2>/dev/null; sleep 1; doas rm -rf $TREE $STATE $CONF $LOG; sh /tmp/brfs-node-ctl.sh start" >/dev/null 2>&1
 }
 
-# --- setup: scratch tree + dedicated brfsd (alt psk/port, no mesh peer) ---
+# --- setup: scratch tree + dedicated brfsd (own port, no reachable peer) ---
 
 note "setup: scratch tree + dedicated brfsd"
 R "doas pkill -f 'brfsd.*brfs-rmtest' 2>/dev/null; sleep 1; doas rm -rf $TREE $STATE; doas mkdir -p $TREE $STATE && doas chown admin $TREE" \
 	|| { echo "FATAL: scratch setup failed"; exit 1; }
-R "printf 'rmtest-psk\n' > /tmp/brfs-rmtest.psk && doas chown root:wheel /tmp/brfs-rmtest.psk && doas chmod 600 /tmp/brfs-rmtest.psk"
-R "printf '%s\n' 'node_id = \"a-rmtest\"' 'replicated_path = \"$TREE\"' 'state_dir = \"$STATE\"' 'listen = \"127.0.0.1:4592\"' 'peers = [\"127.0.0.1:4599\"]' 'psk_file = \"/tmp/brfs-rmtest.psk\"' 'primary = true' > $CONF"
+R "printf '%s\n' 'name = \"rmtest\"' 'replicated_path = \"$TREE\"' 'state_dir = \"$STATE\"' 'listen = \"127.0.0.1:4592\"' 'peers = [\"nobody.invalid:4599\"]' 'tls_cert = \"/tmp/brfs-node.pem\"' 'tls_key = \"/tmp/brfs-node.key\"' 'tls_ca = \"/tmp/brfs-ca.pem\"' > $CONF"
 
 # Stop the main daemon to avoid interference.
 R "sh /tmp/brfs-node-ctl.sh stop"

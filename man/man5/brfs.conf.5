@@ -1,4 +1,4 @@
-.Dd September 12, 2026
+.Dd December 24, 2026
 .Dt BRFS.CONF 5
 .Os
 .Sh NAME
@@ -16,15 +16,20 @@ needs via ioctl at startup.
 .Pp
 The following keys are recognized:
 .Bl -tag -width "replicated_path"
-.It Va node_id Pq string, required
-Unique identifier of this node in the replication group.
-Used as the last-writer-wins tiebreak: conflicts resolve by
-(origin_seq, node_id).
+.It Va name Pq host name, required
+This node's host name, as the other nodes list it in
+.Va peers .
+The certificate in
+.Va tls_cert
+must carry it as a DNS subjectAltName.
+A replacement node may take over the name of the node it replaces.
 .It Va replicated_path Pq absolute path, required
 The replicated folder: an ordinary local tree on UFS2 or ZFS.
 No new mount point; every member holds a full local copy.
 .It Va state_dir Pq absolute path, default: Pa /var/db/brfs
-Daemon state: content set, staging area, conflict quarantine.
+Daemon state: node ID, content set, staging area, conflict quarantine.
+The node ID is generated when the directory is first used, so never copy
+a state directory to another node.
 The staging area MUST be on the same filesystem as
 .Va replicated_path
 (the atomic-rename requirement) and MUST NOT be inside it (a watched
@@ -35,17 +40,11 @@ Peer listener address
 .Pq Qq host:port
 for the replication protocol.
 .It Va peers Pq string array, required, max 16
-Every other member of the group (full mesh).
-Numeric addresses only in the POC.
-.It Va psk_file Pq path
-File containing the pre-shared key for the HELLO handshake.
-The PSK still runs over TLS when TLS is enabled (defense in depth).
-.It Va primary Pq bool, default: false
-Initial-seed role: exactly one node starts with
-.Va primary
-set; it treats its local tree as authoritative.
-Every other member starts with an empty content set and pulls via RESYNC
-before announcing anything local.
+Every other member of the group (full mesh), each as
+.Pq Qq name:port .
+The name is used for DNS, for the TLSA lookup and for the certificate
+check, in both directions.
+IP addresses are refused.
 .It Va rate_limit Pq integer, default: 0
 Outbound transfer cap in bytes/sec, applied per peer connection as a
 credit bucket refilled by the daemon timer (bucket capacity is one
@@ -75,24 +74,25 @@ to whole-file pulls, never correctness.
 .It Va rdc_min Pq integer, default: 65536
 File-size threshold for manifest mode; smaller files transfer whole
 (below one chunk the manifest cannot pay for its round trip).
-.It Va tls_cert , tls_key , tls_ca Pq paths
-TLS/mTLS for all peer connections (TLS 1.3 minimum, KTLS offload when the
-kernel supports it).
-Validation is DANE TLSA-first with the local trust store as fallback
-(DNSSEC is out of scope).
-All of
-.Va tls_cert
+.It Va tls_cert Pq path, required
+PEM certificate chain of this node, leaf first.
+Every node both dials and accepts, so the certificate must allow
+.Em serverAuth
 and
-.Va tls_key
-must be set to enable TLS;
-.Va tls_ca
-selects the fallback trust anchor.
-Without these, peers fall back to plain TCP + PSK (air-gapped mode).
+.Em clientAuth .
+An intermediate CA in the chain must not exclude either of them.
+.It Va tls_key Pq path, required
+PEM private key for
+.Va tls_cert .
+.It Va tls_ca Pq path, default: the system trust store
+PEM file with the CA that signs the other nodes.
+See
+.Sx PEER AUTHENTICATION .
 .It Va tls_ktls Pq boolean, default: true
-Kernel TLS offload for peer connections.
-Escape hatch to force userspace TLS crypto if kernel TLS misbehaves on a
-given kernel/NIC combination.
-Requires restart.
+Let the kernel encrypt and decrypt after the handshake.
+When false,
+.Xr brfsd 8
+does that work itself; connections are encrypted either way.
 .It Va events_drop Pq string array, default: empty
 Event classes to drop at intake (selective filtering).
 Valid names:
@@ -109,6 +109,34 @@ this to shed noisy classes (attrib = mode/mtime churn), not for content
 filtering.
 Changing this key requires a restart.
 .El
+.Sh PEER AUTHENTICATION
+Peers talk mutual TLS 1.3.
+A connection is accepted only when the other end's certificate names
+exactly one entry of
+.Va peers
+.Pq wildcards do not count
+and allows both TLS roles; a dialed peer must present the name that was
+dialed.
+.Pp
+The certificate is then verified with the TLSA records at
+.Li _port._tcp.name ,
+where name and port are those in
+.Va peers :
+.Bl -bullet
+.It
+If at least one record is usable, the records decide alone.
+A certificate that matches none of them is refused, even when
+.Va tls_ca
+signed it.
+.It
+If there are no records, or none is usable, or the lookup fails,
+.Va tls_ca
+decides.
+The log says which of these applied.
+.El
+.Pp
+DNSSEC is not required.
+A failed refresh keeps the previous answer.
 .Sh SIGNALS AND RELOAD
 Sending
 .Dv SIGHUP
@@ -116,14 +144,23 @@ to
 .Xr brfsd 8
 re-reads this file.
 Reloadable at runtime:
-.Va psk_file
-content, additions to
 .Va peers ,
+the
+.Va tls_*
+keys and the files they name,
 .Va rate_limit ,
 .Va fetch_window ,
 .Va rdc ,
 and
 .Va rdc_min .
+.Pp
+New certificates apply to new connections.
+If they cannot be loaded, the running ones stay in use.
+A changed
+.Va tls_ca
+closes all connections, which then have to pass the new CA.
+A peer that is no longer listed is disconnected at once.
+.Pp
 All other keys require a restart; a change to one is logged as a warning
 and ignored.
 A reload that fails to parse keeps the running configuration.

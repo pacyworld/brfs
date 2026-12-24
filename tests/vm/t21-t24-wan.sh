@@ -2,10 +2,7 @@
 # t21-t24-wan.sh — WAN/chaos track T21-T24, run on the HOST (freebsd-dev1)
 # driving the brfs-a/b/c bhyve rig over ssh.
 #
-# Expects per node: /tmp/brfsd, /tmp/brfsctl, /tmp/brfs.conf,
-# /tmp/brfs.psk, /tmp/brfs-node-ctl.sh (guest-side helper), brfs.ko
-# loaded, admin ssh + doas nopass, TLS certs deployed.  This script
-# deploys /tmp/brfs-wan-ctl.sh itself.
+# Expects nodes prepared by deploy-rig.sh, admin ssh + doas nopass.
 #
 # Impairment mechanism: dummynet pipes scoped to peer-pair traffic — one
 # OUTBOUND rule per peer per node matching all IP between the pair; ssh
@@ -160,6 +157,7 @@ reset_all() {
 	for ip in $A $B $C; do
 		CTL "$ip" started || { fail "brfsd start on $ip"; CTL "$ip" log 8; }
 	done
+	CTL $A seed || fail "seed on a"
 }
 
 should_run() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }

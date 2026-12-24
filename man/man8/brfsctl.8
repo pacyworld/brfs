@@ -1,4 +1,4 @@
-.Dd August 28, 2026
+.Dd December 24, 2026
 .Dt BRFSCTL 8
 .Os
 .Sh NAME
@@ -8,7 +8,9 @@
 .Nm
 .Cm stats
 .Nm
-.Cm status | peers | backlog | journal | resync
+.Cm status | peers | backlog | journal | resync | gc | metrics
+.Nm
+.Cm seed
 .Nm
 .Cm conflicts Cm list
 .Nm
@@ -38,17 +40,31 @@ Show kernel-module counters: enabled state, total events, ring drops,
 ring size.
 Works with no daemon running (the kernel module is the source).
 .It Cm status
-Node state: node_id, primary/resynced flags, tree and state_dir paths,
-content-set counts (live records and tombstones), sequence counters,
-in-flight fetches, and the mass-delete guard state.
+Node state: name, node ID, version, transport, days until the
+certificate expires, whether the node has joined the mesh, tree and
+state_dir paths, content-set counts (live records and tombstones),
+sequence counters, in-flight fetches, and the mass-delete guard state.
 .It Cm peers
-Mesh peers: node id, connection state, direction, address, write-buffer
-depth, and the member's latest ack-horizon watermark claim for our
-journal (the
-.Cm claim
-column;
+Mesh connections, one per line: name, state, direction, address,
+write-buffer depth, the member's latest ack-horizon watermark claim for
+our journal
+.Pq Cm claim ;
 .Ql -
-when the member never claimed).
+when it never claimed), its node ID
+.Pq Cm id
+and what its certificate was verified with
+.Pq Cm trust :
+.Cm dane ,
+or the CA because of
+.Cm ca_no_records , ca_no_usable_records
+or
+.Cm ca_dane_unavailable .
+.It Cm seed
+Start a new mesh from this node's tree.
+Run it once, on one node.
+Refused when the node has already joined.
+.It Cm metrics
+Kernel counters and daemon state in Prometheus text format.
 .It Cm backlog
 Queue depths: pending journal entries, incoming fetches, completion
 queue.

@@ -33,6 +33,7 @@ sleep 8
 for ip in $A $B $C; do
 	CTL $ip started || { fail "brfsd start on $ip"; CTL $ip log 8; }
 done
+CTL $A seed || fail "seed on a"
 
 note "seed $N files on A"
 R $A "mkdir -p $TREE/g && i=0; while [ \$i -lt $N ]; do echo data-\$i > $TREE/g/f\$i; i=\$((i+1)); done"

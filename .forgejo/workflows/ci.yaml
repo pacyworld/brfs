@@ -20,10 +20,19 @@ jobs:
       - name: Unit tests
         run: MALLOC_CONF=junk:true zig build test
 
+      - name: Unit tests, shipped build mode
+        run: zig build test -Doptimize=ReleaseSafe
+
+      - name: Unit tests, plaintext lab build
+        run: MALLOC_CONF=junk:true zig build test -Dplaintext=true
+
       # Exe targets: zig build test does NOT fully analyze brfsd/brfsctl
       # (rig-proven harness lesson), so build them explicitly.
       - name: Build brfsd + brfsctl
         run: zig build -Doptimize=ReleaseSafe
+
+      - name: Build the plaintext lab variant
+        run: zig build -Doptimize=ReleaseSafe -Dplaintext=true --prefix zig-out/plaintext
 
       # Compile check of the kernel module against this host's /usr/src.
       # (A kmod built for a different point release is never shipped; the

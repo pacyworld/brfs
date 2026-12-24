@@ -28,17 +28,17 @@ TULOG() { R "doas grep -cF \"$1\" /tmp/brfsd-tu.log || true" | tr -d ' \r\n'; }
 TU_start() { # start the scratch daemon (nohup like the main rig)
 	R "doas pkill -x brfsd 2>/dev/null; sleep 1; doas rm -f /tmp/brfsd-tu.log; doas sh -c 'nohup /tmp/brfsd --config=/tmp/brfs-tu.conf > /tmp/brfsd-tu.log 2>&1 &'"
 	sleep 4
+	R "doas /tmp/brfsctl seed" >/dev/null # refused once the state_dir has joined
 	TULOG "watch root registered"
 }
 
 cleanup() {
-	R "doas pkill -x brfsd 2>/dev/null; sleep 1; doas zfs destroy -f testz/brfstu 2>/dev/null; doas rm -f /tmp/brfs-tu.conf /tmp/brfs-tu.psk /tmp/brfsd-tu.log; sh /tmp/brfs-node-ctl.sh start" >/dev/null 2>&1
+	R "doas pkill -x brfsd 2>/dev/null; sleep 1; doas zfs destroy -f testz/brfstu 2>/dev/null; doas rm -f /tmp/brfs-tu.conf /tmp/brfsd-tu.log; sh /tmp/brfs-node-ctl.sh start" >/dev/null 2>&1
 }
 
-note "setup: scratch dataset + dedicated brfsd (alt psk/port, no mesh peer)"
+note "setup: scratch dataset + dedicated brfsd (own port, no reachable peer)"
 R "doas zfs destroy -rf testz/brfstu 2>/dev/null; doas zfs create testz/brfstu && doas mkdir -p /testz/brfstu/tree /testz/brfstu/state && doas chown -R admin /testz/brfstu/tree" || { echo "FATAL: scratch setup failed"; exit 1; }
-R "printf 'tu-psk-not-the-mesh-key\n' > /tmp/brfs-tu.psk && doas chown root:wheel /tmp/brfs-tu.psk && doas chmod 600 /tmp/brfs-tu.psk"
-R "printf '%s\n' 'node_id = \"a-tu\"' 'replicated_path = \"/testz/brfstu/tree\"' 'state_dir = \"/testz/brfstu/state\"' 'listen = \"127.0.0.1:4591\"' 'peers = [\"127.0.0.1:4599\"]' 'psk_file = \"/tmp/brfs-tu.psk\"' 'primary = true' > /tmp/brfs-tu.conf"
+R "printf '%s\n' 'name = \"tu\"' 'replicated_path = \"/testz/brfstu/tree\"' 'state_dir = \"/testz/brfstu/state\"' 'listen = \"127.0.0.1:4591\"' 'peers = [\"nobody.invalid:4599\"]' 'tls_cert = \"/tmp/brfs-node.pem\"' 'tls_key = \"/tmp/brfs-node.key\"' 'tls_ca = \"/tmp/brfs-ca.pem\"' > /tmp/brfs-tu.conf"
 
 R "sh /tmp/brfs-node-ctl.sh stop"
 [ "$(TU_start)" = "1" ] || { fail "scratch brfsd start"; R "doas cat /tmp/brfsd-tu.log"; cleanup; exit 1; }

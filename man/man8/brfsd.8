@@ -1,4 +1,4 @@
-.Dd August 28, 2026
+.Dd December 24, 2026
 .Dt BRFSD 8
 .Os
 .Sh NAME
@@ -9,12 +9,14 @@
 .Op Fl Fl config Ns = Ns Ar path
 .Nm
 .Fl h | Fl Fl help
+.Nm
+.Fl Fl version
 .Sh DESCRIPTION
 The
 .Nm
 daemon replicates a local directory tree between members of a BrFS
 replication group, DFSR-style: multi-master, last-writer-wins with
-deterministic (origin_seq, node_id) tiebreak, losers quarantined under
+deterministic (origin_seq, node ID) tiebreak, losers quarantined under
 .Pa state_dir/conflicts/ .
 .Pp
 .Nm
@@ -24,10 +26,10 @@ kernel module (the ONLY change-detection path; there is no inotify
 fallback), maintains the content set in LMDB under
 .Pa state_dir/csdb ,
 and exchanges framed binary messages with every other member over a full
-mesh (PSK-authenticated HELLO; TLS 1.3 with KTLS offload and DANE
-TLSA-first validation when
-.Va tls_cert / Va tls_key
-are configured).
+mesh of mutual TLS 1.3 connections.
+Certificates are checked against TLSA records first and a CA otherwise;
+see
+.Xr brfs.conf 5 .
 .Pp
 The kernel module must be loaded before
 .Nm
@@ -47,20 +49,64 @@ See
 .Xr brfs.conf 5 .
 .It Fl h | Fl Fl help
 Print usage and exit.
+.It Fl Fl version
+Print the version and exit.
 .El
+.Sh NODES
+A node is known to operators by its host name
+.Pq Va name ,
+which its certificate proves.
+Internally it also has a random node ID, generated together with its
+.Pa state_dir .
+Nobody has to configure or look after the ID.
+.Ss Starting a mesh
+Start
+.Nm
+on every node, then run
+.Ic brfsctl seed
+on one of them.
+That node publishes its tree.
+Every other node first pulls the records of a node that has joined, and
+only then announces the files it already had; until then it holds them
+back.
+.Ss Replacing a node
+Give the new machine the old host name and a certificate for it, and
+start
+.Nm
+with an empty
+.Pa state_dir .
+It joins by itself and gets a new node ID.
+The other nodes need no change and there is nothing to clean up.
+Do not run
+.Ic brfsctl seed
+on a replacement, not even for the node that started the mesh.
+.Ss Adding or removing a node
+Edit
+.Va peers
+on the other nodes and send
+.Dv SIGHUP .
+.Ss Plaintext lab build
+.Ql zig build -Dplaintext=true
+builds an
+.Nm
+that uses plain TCP: no encryption, and any host that can connect may
+claim any configured name.
+It is for closed labs only.
+It logs a warning at startup, shows
+.Ql plaintext
+in its version, and cannot talk to a normal build.
 .Sh SIGNALS
 .Bl -tag -width "SIGTERM"
 .It Dv SIGHUP
-Reload the configuration (runtime reconfig).
-Reloadable without restart: the PSK (re-read from
-.Va psk_file ;
-applies to new handshakes), the peer list (NEW addresses get outbound
-dials; existing connections are untouched, and peer REMOVAL requires a
-restart), and
-.Va rate_limit .
-Changes to identity/topology fields
-.Pq Va node_id , replicated_path , state_dir , listen , primary , tls_*
+Reload the configuration: the peer list, the certificate, key and CA, and
+the transfer settings.
+Changes to
+.Va name , replicated_path , state_dir , listen
+and
+.Va events_drop
 are logged as warnings and ignored.
+See
+.Xr brfs.conf 5 .
 A reload that fails to parse keeps the running configuration.
 .It Dv SIGTERM , Dv SIGINT
 Clean shutdown: completion-worker drain, content-set checkpoint, watch

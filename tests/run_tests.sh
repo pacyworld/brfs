@@ -17,6 +17,8 @@ cd "$(dirname "$0")/.."
 
 echo "==> zig build test"
 zig build test
+echo "==> zig build test (plaintext lab build)"
+zig build test -Dplaintext=true
 
 # zig build test does NOT fully analyze the exe targets (a daemon.zig
 # callsite error slipped through 2026-08-26): build the binaries too.
