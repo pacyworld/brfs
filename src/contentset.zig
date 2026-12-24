@@ -474,11 +474,9 @@ pub const ContentSet = struct {
             }
             gop.value_ptr.* = rec;
             self.indexDir(gop.key_ptr.*, rec);
-            // The local seq counter survives even if the record carrying
-            // the max local seq is later GC'd (meta is the floor, the
-            // record scan covers anything newer than the last commit).
-            if (rec.ver.origin == self.local_origin and rec.ver.seq >= self.local_next_seq)
-                self.local_next_seq = rec.ver.seq + 1;
+            // The meta value is the floor, so the counter survives the GC
+            // of the record that carried the highest seq.
+            self.observeSeq(rec.ver.seq);
         }
     }
 
@@ -541,6 +539,13 @@ pub const ContentSet = struct {
         try self.learnId(fsid, fileid, 0, "");
     }
 
+    /// Logical clock: the next local version is higher than every version
+    /// this node holds, whoever made it.  An edit of a received file must
+    /// win over the version it was based on.
+    fn observeSeq(self: *ContentSet, seq: u64) void {
+        if (seq >= self.local_next_seq) self.local_next_seq = seq + 1;
+    }
+
     /// Persist a reserved ceiling seq_reserve_window ahead of the next
     /// issuable seq.  Called at open (first window) and by nextVersion
     /// when a burst exhausts the window mid-flight; flush() tops it up
@@ -585,10 +590,7 @@ pub const ContentSet = struct {
         // and re-upserts keep the original stamp.
         if (r.state == .deleted and r.deleted_at == 0)
             r.deleted_at = std.time.timestamp();
-        // Keep the local seq floor monotonic even for records applied from
-        // the wire with our own origin (restart replay corner).
-        if (r.ver.origin == self.local_origin and r.ver.seq >= self.local_next_seq)
-            self.local_next_seq = r.ver.seq + 1;
+        self.observeSeq(r.ver.seq);
 
         self.ensureTxn() catch |e| {
             self.abortTxn();
@@ -1315,6 +1317,35 @@ test "kill -9 mid-burst never reuses an announced version seq" {
         for (issued) |s| try std.testing.expect(cs.local_next_seq > s);
         const v = cs.nextVersion();
         for (issued) |s| try std.testing.expect(v.seq != s);
+    }
+}
+
+test "a local change is newer than every version this node has received" {
+    // The other node is far ahead, as an old member is of a replacement.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpStateDir(alloc, &tmp);
+    defer alloc.free(dir);
+
+    var received = sampleRecord(1_000_000);
+    received.ver.origin = test_node_id + 1;
+    {
+        var cs = try openTest(alloc, dir);
+        try cs.upsert("busy.txt", received);
+        // Before anything is committed.
+        const v = cs.nextVersion();
+        try std.testing.expectEqual(test_node_id, v.origin);
+        try std.testing.expectEqual(Relation.conflict_incoming_wins, relate(v, received.ver));
+        received.ver.seq += 1_000_000;
+        try cs.upsert("busy.txt", received);
+        try cs.flush();
+        cs.abortAndClose();
+    }
+    {
+        var cs = try openTest(alloc, dir);
+        defer cs.close();
+        try std.testing.expectEqual(Relation.conflict_incoming_wins, relate(cs.nextVersion(), received.ver));
     }
 }
 

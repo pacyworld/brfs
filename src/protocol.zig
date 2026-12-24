@@ -55,6 +55,9 @@ pub const max_frame: u32 = 16 * 1024 * 1024;
 pub const max_frame_unready: u32 = 4096;
 /// Peers must speak exactly this version; there is no negotiation.
 pub const protocol_version: u16 = 5;
+/// Largest version seq a peer may send.  Received seqs advance the local
+/// counter, which must not overflow.  Out of reach of real use.
+pub const version_seq_max: u64 = 1 << 62;
 
 pub const Op = enum(u16) {
     hello = 1,
@@ -248,7 +251,7 @@ pub const Message = union(enum) {
     manifest: Manifest,
 };
 
-pub const DecodeError = error{ Truncated, FrameTooLarge, BadOp, BadPath, TrailingGarbage, BadProtocol };
+pub const DecodeError = error{ Truncated, FrameTooLarge, BadOp, BadPath, BadVersion, TrailingGarbage, BadProtocol };
 
 /// Peek at a receive buffer: returns the total frame length (header +
 /// op + payload) if a full frame is buffered, 0 if more bytes are needed,
@@ -565,7 +568,9 @@ const Reader = struct {
         return std.mem.readInt(i64, self.buf[self.pos..][0..8], .big);
     }
     fn ver(self: *Reader) DecodeError!Version {
-        return .{ .origin = try self.u64v(), .seq = try self.u64v() };
+        const v = Version{ .origin = try self.u64v(), .seq = try self.u64v() };
+        if (v.seq > version_seq_max) return error.BadVersion;
+        return v;
     }
     fn bytesInto(self: *Reader, out: []u8) DecodeError!void {
         try self.need(out.len);
@@ -869,6 +874,22 @@ test "hostile paths are rejected" {
         try appendInt(&body, t.allocator, u16, @intCast(p.len));
         try body.appendSlice(t.allocator, p);
         try t.expectError(error.BadPath, decode(body.items));
+    }
+}
+
+test "a version that could overflow the local counter is rejected" {
+    for ([_]u64{ version_seq_max, version_seq_max + 1, std.math.maxInt(u64) }) |seq| {
+        const frame = try encode(t.allocator, .{ .tombstone = .{
+            .ver = .{ .origin = 1, .seq = seq },
+            .is_dir = false,
+            .path = "f",
+        } });
+        defer t.allocator.free(frame);
+        const result = decode(frame[4..]);
+        if (seq > version_seq_max)
+            try t.expectError(error.BadVersion, result)
+        else
+            try t.expectEqual(seq, (try result).tombstone.ver.seq);
     }
 }
 

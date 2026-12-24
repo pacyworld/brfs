@@ -1,7 +1,7 @@
-# BrFS peer protocol (POC)
+# BrFS peer protocol (version 5)
 
-Full mesh, framed binary over TCP on a trusted LAN. Every message is
-length-prefixed. All operations are idempotent: receiving the same message
+Full mesh, framed binary over mutual TLS 1.3 (see Security). Every message
+is length-prefixed. All operations are idempotent: receiving the same message
 twice, or a FETCH for a file already at that version, is a no-op — retries
 are trivially safe.
 
@@ -14,19 +14,21 @@ are trivially safe.
 ```
 
 `len` covers op + payload and MUST NOT exceed BRFS_MAX_FRAME (16 MiB); a
-peer sending a larger frame is dropped. `op` is one of the opcodes below.
+peer sending a larger frame is dropped. Before a peer's HELLO has been
+accepted the limit is 4 KiB and HELLO is the only frame it may send. `op` is
+one of the opcodes below.
 
 ## Byte layouts
 
-All integers are big-endian. Strings (paths, node_id, psk) are
-length-prefixed with a u16 unless noted. `path` is always relative to the
-replicated root and validated on receipt (see below). `ver` is the pair
-`(origin u64, seq u64)`; `origin` is fnv1a64(node_id) of the node where the
+All integers are big-endian. Strings (paths, names) are length-prefixed
+with a u16 unless noted. `path` is always relative to the replicated root
+and validated on receipt (see below). `ver` is the pair
+`(origin u64, seq u64)`; `origin` is the node ID of the node where the
 change was made. `flags` bit0 = ISDIR. Implemented by src/protocol.zig —
 the codec is the authority; keep this table in sync.
 
 ```
-HELLO        proto u16 | node_id | psk | nonce [16]
+HELLO        proto u16 | node_id u64 | name
 ANNOUNCE     ver | flags u16 | mode u16 | size u64 | mtime_sec i64 |
              mtime_nsec u32 | path | sha256 [32]
 FETCH_REQ    ver | offset u64 | len u32 | path
@@ -211,9 +213,12 @@ paths must pass the validation below before ANY filesystem use.
 ## Versions
 
 A file's version is the pair `ver = (origin_node, origin_seq)`:
-`origin_node` is the node_id of the member where the change was made;
-`origin_seq` is a persistent, per-node, strictly monotonic counter
-incremented on every local mutation. Clock time plays no role in ordering
+`origin_node` is the node ID of the member where the change was made;
+`origin_seq` comes from a persistent, per-node, strictly monotonic counter
+that every local mutation increments. Applying a version from another member
+moves the counter past it, so a change always has a higher number than the
+version it was based on, also on a new or quiet node. A frame with an
+`origin_seq` above 2^62 is refused. Clock time plays no role in ordering
 — NTP skew cannot break convergence (T18 verifies).
 
 - Same origin, higher seq → newer (normal update).
@@ -227,7 +232,7 @@ incremented on every local mutation. Clock time plays no role in ordering
 
 | op | name        | payload | notes |
 |----|-------------|---------|-------|
-| 1  | HELLO       | node_id, protocol version, PSK, nonce | handshake; nonce prevents replay |
+| 1  | HELLO       | protocol version, node ID, name | first frame each way, once the certificates are verified |
 | 2  | ANNOUNCE    | path, op-flags, size, mtime, sha256, ver | flags carry ISDIR |
 | 3  | FETCH_REQ   | path, ver, offset, len | receiver-driven pull: one chunk in flight per fetch (flow control) |
 | 4  | FETCH_DATA  | path, ver, offset, len, data | one requested chunk; empty data at offset==size completes a 0-byte file |
@@ -305,13 +310,54 @@ must NOT re-announce. Install operations are marked in the journal and the
 resulting rename-into-place event is swallowed. This is the classic DFSR
 loop hazard; it is covered by test T7.
 
-## Security (POC)
+## Nodes: names and IDs
 
-Bind to a trusted interface; HELLO carries a pre-shared key + nonce.
-TLS/mTLS is Phase 2 (promoted from Phase 3 on 2026-08-24: users WILL run
-this across the public internet, and compliance regimes require encrypting
-all data in motion, LAN/VPN included).  House TLS rules apply: DANE TLSA
-validation primary, local CA trust store as fallback, DNSSEC ignored;
-Pacy World CA (OpenBao-issued) node certificates.  The framed codec above
-is transport-agnostic — TLS wraps the byte stream without touching
-framing.
+| | Host name | Node ID |
+|---|---|---|
+| Example | `node-b.example.net` | `8d1c270cba158b69` |
+| Set by | the operator (`name`, `peers`, certificate) | generated with the state_dir |
+| Identifies | the machine's role, to people, DNS and TLS | one copy of the state, in versions and watermarks |
+| When a node is replaced | reused | new |
+
+HELLO is accepted when its name is the member the certificate proved and
+its node ID is nonzero, not ours, and not in use by another member. The
+last two happen when a state_dir was copied from one node to another.
+
+Watermarks are stored per node ID. A replaced node therefore starts from
+zero with everybody, without any cleanup.
+
+## Joining
+
+A node with a blank state_dir has not joined. It pulls every record of its
+peers but announces nothing of its own, and it answers RESYNC_REQ only
+after joining. It joins when the first RESYNC stream from a joined peer is
+complete; its own files that nobody else had are announced then. `brfsctl
+seed` makes the first node of a new mesh join without a peer.
+
+## Security
+
+Connections are mutual TLS 1.3. Resumption is off, because a resumed
+session skips the certificate check. In both directions the certificate
+must
+
+1. carry the name of exactly one configured member as a DNS
+   subjectAltName, without wildcards; when dialing, the dialed one;
+2. allow serverAuth and clientAuth;
+3. pass that member's TLSA records at `_port._tcp.name` (port as in
+   `peers`) when at least one of them is usable, and the CA otherwise.
+   Records that do not match refuse the peer; the CA is not asked.
+
+The name in the certificate only selects the member to check against. Only
+step 3 authenticates it. HELLO is sent after all of this, so a refused
+peer learns nothing about the node.
+
+TLSA records are looked up ahead of connections and refreshed by TTL,
+between 1 minute and 24 hours; after 5 minutes when there are none, and
+after 1 minute when the lookup failed. A failed refresh keeps the previous
+answer. Until the first lookup has finished, the member is refused.
+
+A connection has 10 seconds to become ready, and at most 32 connections
+may be waiting for that.
+
+`zig build -Dplaintext=true` replaces TLS with plain TCP for closed labs:
+no encryption, and HELLO's name is taken at its word.
