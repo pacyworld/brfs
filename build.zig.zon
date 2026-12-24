@@ -3,6 +3,12 @@
     .version = "0.0.0",
     .fingerprint = 0x1db5b00d01a9a56d,
     .minimum_zig_version = "0.15.0",
+    .dependencies = .{
+        .dane = .{
+            .url = "https://pacyworld.dev/buenapp/dane-zig/archive/v0.2.1.tar.gz",
+            .hash = "dane-0.2.1-AzKYs594CgAIctxszX-IYa-ChnsfmgotPqcVP5DlpsL4",
+        },
+    },
     .paths = .{
         "build.zig",
         "src",

@@ -28,6 +28,12 @@ fn addOpenSsl(b: *std.Build, mod: *std.Build.Module) void {
     mod.addObjectFile(b.path("lib/ssl-link/libcrypto.so"));
 }
 
+fn addDane(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const dep = b.dependency("dane", .{ .target = target, .optimize = optimize });
+    mod.addImport("dane", dep.module("dane"));
+    mod.addImport("dane-openssl", dep.module("dane-openssl"));
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -50,6 +56,7 @@ pub fn build(b: *std.Build) void {
     brfsd_mod.addImport("ucl", ucl_mod);
     addLmdb(b, brfsd_mod);
     addOpenSsl(b, brfsd_mod);
+    addDane(b, brfsd_mod, target, optimize);
 
     const brfsd = b.addExecutable(.{
         .name = "brfsd",
@@ -87,6 +94,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("ucl", ucl_mod);
     addLmdb(b, test_mod);
     addOpenSsl(b, test_mod);
+    addDane(b, test_mod, target, optimize);
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
