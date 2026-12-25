@@ -148,7 +148,7 @@ R "$B" 'doas /tmp/brfsctl status' | grep '^incoming:' | sed 's/^/  before kill: 
 m0=$(mtime_of $B)
 wait_checkpoint $B "$m0" || fail "B checkpoint before kill"
 kill_and_wait
-R "$B" "echo '  -9 at: '$(ls $TREE/p1-*.bin 2>/dev/null | wc -l | tr -d ' ')/80 files"
+R "$B" "n=\$(ls $TREE/p1-*.bin 2>/dev/null | wc -l | tr -d ' '); echo \"  -9 at: \$n/80 files\""
 set_rate $A - || fail "restore A rate_limit"
 start_daemon "$B" || fail "restart B after full pull"
 if wait_count $B p1 80 60; then
@@ -180,7 +180,7 @@ R "$B" 'doas /tmp/brfsctl status' | grep '^incoming:' | sed 's/^/  before kill: 
 m0=$(mtime_of $B)
 wait_checkpoint $B "$m0" || fail "B checkpoint before diff kill"
 kill_and_wait
-R "$B" "echo '  -9 at: '$(ls $TREE/p2-*.bin 2>/dev/null | wc -l | tr -d ' ')/80 new files"
+R "$B" "n=\$(ls $TREE/p2-*.bin 2>/dev/null | wc -l | tr -d ' '); echo \"  -9 at: \$n/80 new files\""
 set_rate $A - || fail "restore A rate_limit after diff"
 start_daemon "$B" || fail "restart B after diff"
 if wait_count $B p2 80 60; then
