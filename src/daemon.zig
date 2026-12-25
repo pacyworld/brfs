@@ -3545,13 +3545,12 @@ pub const Daemon = struct {
                 var have_fetch = false;
                 if (self.incoming.get(m.path)) |inc| {
                     switch (contentset.relate(m.ver, inc.ver)) {
-                        .same => {
+                        .same, .older, .conflict_stored_wins => {
                             have_fetch = true;
                             p.addWmHold(m.path, m.jseq, m.ver) catch |err| {
                                 log(.err, "cannot hold watermark for {s}: {s}", .{ m.path, @errorName(err) });
                             };
                         },
-                        .older, .conflict_stored_wins => have_fetch = true,
                         else => {},
                     }
                 }
@@ -4817,4 +4816,73 @@ test "announce hold upgrades to the journal seq and a given-up fetch keeps it" {
     };
     b.d.onTombstone(p, tomb);
     try testing.expectEqual(@as(u64, 5), b.d.cs.journalWm(sender));
+}
+
+test "an older resync entry still holds that peer's watermark" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a = try TestNode.create(&pki, "node-a", &.{"node-b"});
+    defer a.destroy();
+    const b = try TestNode.create(&pki, "node-b", &.{"node-a", "node-c"});
+    defer b.destroy();
+    const c = try TestNode.create(&pki, "node-c", &.{"node-b"});
+    defer c.destroy();
+    try a.wire(b);
+    try b.wire(a);
+    try b.wire(c);
+    try c.wire(b);
+    settle(&.{ a, b, c }, 500);
+    try b.d.cs.setJoined();
+
+    const ma = b.d.table.find("node-a").?;
+    const mc = b.d.table.find("node-c").?;
+    var pa: ?*Peer = null;
+    var pc: ?*Peer = null;
+    for (b.d.peers.items) |q| {
+        if (q.state != .ready) continue;
+        if (q.member == ma) pa = q;
+        if (q.member == mc) pc = q;
+    }
+    const p_a = pa orelse return error.NoPeerA;
+    const p_c = pc orelse return error.NoPeerC;
+
+    const sha = [_]u8{0xdd} ** 32;
+    const va = contentset.Version{ .origin = a.d.cs.local_origin, .seq = 2 };
+    const vc = contentset.Version{ .origin = c.d.cs.local_origin, .seq = 1 };
+    b.d.onResyncEntry(p_a, .{
+        .ver = va,
+        .is_dir = false,
+        .state = .live,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "x.bin",
+        .sha256 = sha,
+        .jseq = 10,
+    });
+    try testing.expect(b.d.incoming.contains("x.bin"));
+    b.d.onResyncDone(p_a, .{ .count = 1, .journal_head = 10 });
+    try testing.expectEqual(@as(u64, 9), b.d.cs.journalWm(p_a.node_id));
+
+    // C's diff lists the older v1 while A's v2 fetch is still pending.
+    b.d.onResyncEntry(p_c, .{
+        .ver = vc,
+        .is_dir = false,
+        .state = .live,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "x.bin",
+        .sha256 = sha,
+        .jseq = 4,
+    });
+    b.d.onResyncDone(p_c, .{ .count = 1, .journal_head = 4 });
+    try testing.expectEqual(@as(u64, 3), b.d.cs.journalWm(p_c.node_id));
+
+    // Installing v2 supersedes C's v1 entry and releases both holds.
+    b.d.upsertFromWire("x.bin", va, false, 0o644, 4096, 0, 0, sha);
+    try testing.expectEqual(@as(u64, 10), b.d.cs.journalWm(p_a.node_id));
+    try testing.expectEqual(@as(u64, 4), b.d.cs.journalWm(p_c.node_id));
 }
