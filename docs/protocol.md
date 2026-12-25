@@ -189,8 +189,13 @@ Files at or above the receiver's `rdc_min` (default 64 KiB) replicate as
    chunks once.
 2. The MANIFEST stream delivers ordered entries (`len, hash16`), offsets
    implicit, frames at ~512 KiB, `start_off` chaining the receiver's
-   cursor (a desync drops the conn; stalls re-drive via the usual
-   machinery).
+   cursor. While a manifest cut is pending the sender sends an empty
+   MANIFEST keepalive every 5 s; an empty frame never finishes a nonempty
+   file. A frame below the cursor is a duplicate and is ignored. A frame
+   above the cursor is ignored only when the fetch restarted (late frame
+   from the previous stream); otherwise it is a desync and drops the
+   connection. Malformed frames still drop the connection. The final
+   whole-file SHA-256 remains the integrity arbiter.
 3. The receiver resolves each chunk against its persistent
    content-addressed chunk index (`state_dir/rdcdb`, an LMDB env separate
    from the content set — a rebuildable cache). A hit becomes a **verified
@@ -206,11 +211,12 @@ Files at or above the receiver's `rdc_min` (default 64 KiB) replicate as
    SHA-256 check runs on the completion worker before install.
 
 Every failure mode degrades toward the pre-D37 whole-file pull: no index
-(all-literal manifest), CHUNK_REQ refused (`nack_no_rdc` → plain fetch),
-copy-verify failures (per-chunk literal), any assembly damage (final
-hash mismatch → bounded requeue). The chunk index being empty or wiped
-is a performance event, never a correctness one. NACK code 3
-(`nack_no_rdc`) was added for the refusal case.
+(all-literal manifest), CHUNK_REQ refused or manifest cut failure
+(`nack_no_rdc` to plain fetch), copy-verify failures (per-chunk literal),
+and any assembly or install failure (retry with growing capped delay).
+The chunk index being empty or wiped is a performance event, never a
+correctness one. NACK code 3 (`nack_no_rdc`) covers the refusal and cut
+failure cases.
 
 Decoding is strict: every byte of the payload must be consumed
 (TrailingGarbage), every length field must fit the frame (Truncated), and
@@ -294,15 +300,48 @@ demoted (logged; repeated violations = disconnect).
 A fetch goes to the peer whose ANNOUNCE/RESYNC_ENTRY started it (the
 presumed holder). A NACK for the *current* fetch attempt is handled by
 code: `missing` (the source does not hold the record/version) triggers a
-**source fallback** — the receiver keeps its staged bytes and resumes the
-pull at the current offset from another ready peer (full mesh: any
-converged peer can serve; tried-sources are tracked per fetch so fallback
-never loops; when every ready peer has been tried, the fetch aborts and
-the stall sweep / next ANNOUNCE / RESYNC re-drives it). `stale` (the
-record moved on at the source) aborts the fetch — the NACKer re-ANNOUNCEs
-the fresh version, which re-drives the pull. A NACK whose version does not
-match the current attempt is ignored (superseded attempts must not kill a
-fresh fetch).
+**source fallback**: the failed attempt releases its active slot and
+another peer is chosen only when it is a known holder (its watermark hold
+for the path has the same version) or when the announcing peer failed or
+is gone. Tried-sources are tracked per fetch so fallback never loops.
+When no usable source has capacity or every ready peer has been tried,
+the fetch stays queued or retries with a growing capped delay (1 s
+doubling to 30 s) without a reconnect. `stale` (the record moved on at
+the source) also retries; the NACKer re-ANNOUNCEs the fresh version,
+which replaces the queued attempt. A NACK whose version or source does
+not match the current attempt is ignored (superseded attempts must not
+kill a fresh fetch). The retry keeps its resync watermark hold until the
+record applies, so the persisted watermark advances only when the fetch
+actually lands.
+
+## Fetch scheduling and stall recovery
+
+Queued fetches hold per-path metadata only; the queue is unbounded (a
+documented open item in docs/PLAN.md) and does not trigger a RESYNC on
+overflow. Queued fetches live in one FIFO per source peer, failed
+fetches wait in a retry heap ordered by deadline, and active fetches
+live in per-peer lists; event work is bounded by active slots and max
+peers, not queued file count. Each peer admits at most
+`max_active_fetches_per_peer` (128) active fetches and has a byte budget
+of `max(chunk_size, fetch_window)`. Requests are issued round-robin
+across active fetches with a fair per-fetch share; a large fetch cannot
+starve a small one, and many small fetches run in parallel.
+
+Peer silence means active fetches and no bytes of any kind arrived from
+the peer for 30 s: the peer is dropped and its active fetches retried.
+A single fetch with an answer queued at the peer (outstanding data or a
+pending manifest) fails only when both hold: 30 s passed without its own
+progress or manifest heartbeat, AND the peer delivered more bytes of any
+kind since the request/last progress than can be queued ahead of its
+answer. A fetch merely waiting for peer budget or a free active slot has
+no answer queued and is not failed by this rule. The sender queue is
+capped at `wbuf_cap`, so `wbuf_cap` plus one maximum frame is a safe
+bound, including for asynchronously cut manifests. A failed or stalled
+fetch never triggers a full-mesh RESYNC;
+it tries an allowed alternate source, then retries on the capped backoff
+without reconnect. Renames retarget a queued or active fetch to the new
+path. `brfs_fetch_queued` and `brfs_fetch_active` report the scheduler
+queues.
 
 ## Ordering
 

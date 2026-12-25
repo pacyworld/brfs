@@ -130,7 +130,7 @@ Status against the house scale rules. "Gap" means the rule is not met.
 | Blocking or CPU-heavy work on the loop | **Gap.** LMDB commits, tree scans, SHA-256 of received chunks and TLS handshakes run on the loop. With `tls_ktls = false`, or when the kernel declines, so does the bulk encryption. DNS, certificate loading, fsync and whole-file hashing do not. |
 | Connections | At most 16 members, one connection each, plus at most 32 that are not verified yet. A full mesh is not a many-clients server; the load is bytes and file changes, not connections. |
 | Many requests per connection | Yes. Fetches are pipelined (`fetch_window`) and replies carry path and version. |
-| Bounded queues, backpressure | Per-peer send queues are capped and a saturated peer is dropped. Ring overflow falls back to a rescan. |
+| Bounded queues, backpressure | Per-peer send queues are capped and a saturated peer is dropped. Ring overflow falls back to a rescan. Fetch pending queue is unbounded metadata for now (see open item). |
 | Beyond one host | Every member holds a full copy and serves reads locally. Writes reach every member, so write load does not shrink with more nodes. |
 | Measured | tests/vm/t-overhead.sh and the WAN track. **Gap:** no load generator with written throughput targets. |
 
@@ -449,6 +449,22 @@ pairs. All ops idempotent. See docs/protocol.md.
   skip-on-(size,sha) (now partially subsumed: RDC dedups byte-identical
   regions already; the skip wins the no-manifest fast path for exact
   duplicates), upstreamable registration API if patch fallback used.
+  **Open item: unbounded fetch queue.** Queued fetches keep per-path
+  metadata only; there is no entry cap or overflow full RESYNC, and
+  bounding the queue with backpressure is deferred to a separate change.
+  **Slow-link fetch recovery DONE 2026-12-24** (local branch
+  fix/slow-link-refetch): per-peer byte budget and fair round-robin over
+  at most 128 active fetches, per-source FIFOs with O(1) activation and a
+  retry heap ordered by deadline, source selection preferring the
+  announcing peer (alternates only when a known holder or the announcer
+  failed/gone), peer silence on missing bytes of any kind, single-fetch
+  stall bound at the sender wbuf cap plus one maximum frame, sender 5 s
+  empty-MANIFEST heartbeat, cut-failure NACK, and tolerant duplicate or
+  restarted manifest frames with malformed frames still dropping. Single
+  stalled fetches never trigger a full mesh RESYNC; retries happen
+  without reconnect and watermark holds remain until the fetch applies.
+  New gauges: brfs_fetch_queued, brfs_fetch_active. Rig coverage:
+  tests/vm/t-slow-link.sh and tests/vm/t-fetch-throughput.sh.
 - **Code-review backlog landings 2026-08-28** (gaps #7/#10/#11/#14/#15/
   #16/#17/#18/#19 + man pages + CI + metrics):
   - #18 staging free-space precondition: beginFetch refuses a fetch whose

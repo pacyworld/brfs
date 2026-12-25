@@ -115,6 +115,16 @@ pub const Peer = struct {
     wm_seq_counts: std.AutoHashMap(u64, u32),
     wm_seq_heap: WmSeqQueue,
     wm_no_seq_holds: u32 = 0,
+    /// All bytes read from the connection so far and when the last byte
+    /// arrived.  Peer silence and single-fetch stall bounds use any traffic,
+    /// not only fetch payloads.
+    rx_bytes_total: u64 = 0,
+    last_rx_ms: i64 = 0,
+    /// Active fetch scheduler state for this peer.  Paths are owned copies
+    /// of the in-flight fetch keys.
+    active_fetches: std.ArrayList([]u8) = .empty,
+    fetch_rr: usize = 0,
+    fetch_outstanding: u64 = 0,
     /// Phase 3b, serve side: this peer was served through this committed
     /// journal head (the DONE it got).  The checkpoint-follow pass
     /// re-serves the newly durable tail without waiting for a reconnect.
@@ -153,6 +163,8 @@ pub const Peer = struct {
         self.wm_holds.deinit();
         self.wm_seq_counts.deinit();
         self.wm_seq_heap.deinit();
+        for (self.active_fetches.items) |path| self.alloc.free(path);
+        self.active_fetches.deinit(self.alloc);
         self.closeFd();
         self.rbuf.deinit(self.alloc);
         self.wbuf.deinit(self.alloc);
@@ -171,15 +183,29 @@ pub const Peer = struct {
         self.wm_no_seq_holds = 0;
     }
 
+    fn maybeCompactWmHeap(self: *Peer) void {
+        if (self.wm_seq_heap.items.len <= 2 * self.wm_seq_counts.count() + 64) return;
+        var fresh = WmSeqQueue.init(self.alloc, {});
+        var it = self.wm_seq_counts.keyIterator();
+        while (it.next()) |k| fresh.add(k.*) catch {
+            fresh.deinit();
+            return;
+        };
+        self.wm_seq_heap.deinit();
+        self.wm_seq_heap = fresh;
+    }
+
     fn addWmSeq(self: *Peer, seq: u64) !void {
         const gop = try self.wm_seq_counts.getOrPut(seq);
         if (gop.found_existing) {
             gop.value_ptr.* += 1;
+            self.maybeCompactWmHeap();
             return;
         }
         gop.value_ptr.* = 1;
         errdefer _ = self.wm_seq_counts.remove(seq);
         try self.wm_seq_heap.add(seq);
+        self.maybeCompactWmHeap();
     }
 
     fn dropWmSeq(self: *Peer, seq: u64) void {
@@ -189,6 +215,7 @@ pub const Peer = struct {
         } else {
             _ = self.wm_seq_counts.remove(seq);
         }
+        self.maybeCompactWmHeap();
     }
 
     /// Record that this peer's watermark must wait for path@ver.  seq 0
@@ -304,6 +331,12 @@ pub const Peer = struct {
         self.violations = 0;
         self.clearWmHolds();
         self.wm_candidate = 0;
+        self.rx_bytes_total = 0;
+        self.last_rx_ms = 0;
+        for (self.active_fetches.items) |path| self.alloc.free(path);
+        self.active_fetches.clearRetainingCapacity();
+        self.fetch_rr = 0;
+        self.fetch_outstanding = 0;
         self.rs_served = 0;
         self.rs_served_valid = false;
         self.rs_deferred = null;
@@ -529,6 +562,8 @@ pub const Peer = struct {
             try self.readTls(&tmp)) orelse return false;
         if (n == 0) return error.PeerGone;
         if (self.rbuf.items.len + n > rbuf_cap) return error.PeerSaturated;
+        self.rx_bytes_total += n;
+        self.last_rx_ms = nowMs();
         try self.rbuf.appendSlice(self.alloc, tmp[0..n]);
         return true;
     }
@@ -590,6 +625,7 @@ pub const Peer = struct {
         self.state = .ready;
         self.violations = 0;
         self.backoff_ms = backoff_initial_ms;
+        self.last_rx_ms = nowMs();
     }
 };
 
@@ -1057,4 +1093,20 @@ test "backoff schedule" {
     p.backoff_ms = backoff_max_ms;
     p.disconnected(50_000);
     try t.expectEqual(@as(i64, 50_000 + backoff_max_ms), p.next_retry_ms);
+}
+
+test "wm seq heap stays bounded across hold churn" {
+    var p = Peer.init(t.allocator);
+    defer p.deinit();
+    const ver = contentset.Version{ .origin = 1, .seq = 1 };
+    var buf: [32]u8 = undefined;
+    for (0..500) |i| {
+        const path = try std.fmt.bufPrint(&buf, "p-{d}", .{i});
+        try p.addWmHold(path, @intCast(i + 2), ver);
+        try p.addWmHold(path, @intCast(i + 1), ver);
+        _ = p.removeWmHold(path);
+    }
+    try t.expect(p.wm_seq_heap.items.len <= 64);
+    try p.addWmHold("a", 100, ver);
+    try t.expectEqual(@as(?u64, 100), p.minWmHoldSeq());
 }

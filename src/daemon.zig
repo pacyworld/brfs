@@ -165,6 +165,8 @@ fn drainerMain(dev_fd: posix.fd_t, evq: *EventQueue) void {
     }
 }
 
+const none_u32: u32 = std.math.maxInt(u32);
+
 /// In-flight incoming fetch metadata (from the ANNOUNCE that started it).
 const Incoming = struct {
     ver: Version,
@@ -179,6 +181,25 @@ const Incoming = struct {
     /// rename off the core loop).  Completing entries are exempt from the
     /// stall-timeout sweep — the worker owns them.
     completing: bool = false,
+    /// True while this fetch owns a staging descriptor and a peer active
+    /// slot.  Queued entries hold metadata only.
+    active: bool = false,
+    /// Source hint from the announcing peer; chosen at activation.
+    hint_id: u64 = 0,
+    /// Data bytes requested but not yet delivered on the current source.
+    outstanding: u64 = 0,
+    /// Peer rx byte total snapshot at request/last own progress, for the
+    /// single-fetch stall queue bound.
+    progress_rx_bytes: u64 = 0,
+    /// Source FIFO membership (queue_nodes index) and retry heap index.
+    queue_node: u32 = none_u32,
+    retry_index: u32 = none_u32,
+    /// Retry backoff for a fetch that has failed every usable source.
+    retry_at_ms: i64 = 0,
+    retry_backoff_ms: i64 = retry_delay_initial_ms,
+    /// A previous attempt for this version existed; late manifest frames
+    /// above the new cursor are ignored.
+    restarted: bool = false,
     /// Gap #10 source-selection: node ID of every source already tried for
     /// this fetch: the announce/resync source first, then fallbacks.  The
     /// last one is the current source.  Bounded by max_peers (full mesh, no
@@ -212,6 +233,41 @@ const Incoming = struct {
 };
 
 const fetch_timeout_ms: i64 = 30_000;
+const retry_delay_initial_ms: i64 = 1_000;
+const retry_delay_max_ms: i64 = 30_000;
+/// Named cap on active fetches per peer; the byte budget (fetch_window)
+/// bounds queued request bytes separately.
+const max_active_fetches_per_peer: usize = 128;
+/// Per-pass work bounds keep activation and retry processing independent
+/// of the number of queued fetches.
+const max_activations_per_pass: usize = 256;
+const max_retries_per_pass: usize = 128;
+/// A sender wbuf is capped at wbuf_cap and at most one maximum frame can
+/// be in flight beyond it.  Delivering more than this since a fetch's own
+/// progress proves its answer can no longer be queued ahead.
+const fetch_answer_queue_bound: u64 = @as(u64, peer_mod.wbuf_cap) + @as(u64, protocol.max_frame);
+/// Sender keepalive while a manifest cut is pending.
+const manifest_heartbeat_ms: i64 = 5_000;
+
+/// One FIFO node per queued fetch; path borrows the Incoming map key.
+const QueueNode = struct {
+    path: []const u8 = &.{},
+    prev: u32 = none_u32,
+    next: u32 = none_u32,
+    owner_id: u64 = 0,
+};
+
+const SourceQueue = struct {
+    head: u32 = none_u32,
+    tail: u32 = none_u32,
+    count: usize = 0,
+};
+
+/// Retry heap entry; path borrows the Incoming map key.
+const RetryItem = struct {
+    at_ms: i64,
+    path: []const u8,
+};
 
 /// Fetch pipelining (D36): bytes requested ahead of staging per fetch.
 /// Chunks land in request order over the ordered conn, so the window is
@@ -242,6 +298,21 @@ const CachedManifest = struct {
     size: u64,
     sha256: [32]u8,
     raw: []u8, // owned packed entries: len u32 BE | hash16
+};
+
+const ManifestWaiter = struct {
+    node_id: u64,
+    last_ms: i64,
+};
+
+const PendingManifest = struct {
+    ver: Version,
+    size: u64,
+    waiters: std.ArrayList(ManifestWaiter) = .empty,
+
+    fn deinit(self: *PendingManifest, alloc: Allocator) void {
+        self.waiters.deinit(alloc);
+    }
 };
 
 /// Rate-limit refill wake cadence while any peer is credit-parked.
@@ -397,6 +468,7 @@ const LitPiece = struct { off: u64, len: u32 };
 
 const RdcFetch = struct {
     plan_id: u64 = 0, // see CopyJob.plan_id
+    restarted: bool = false,
     segs: std.ArrayList(RdcSeg) = .empty,
     manifest_cursor: u64 = 0, // next expected start_off on the manifest stream
     manifest_done: bool = false,
@@ -647,6 +719,16 @@ pub const Daemon = struct {
     changes: std.ArrayList(KEvent) = .empty, // staged changelist
     batch: std.ArrayList(events.Event) = .empty, // drained kernel events
     incoming: std.StringHashMap(Incoming),
+    /// Per-source-peer FIFOs of queued fetch map keys (indexed node pool)
+    /// and the retry heap ordered by retry deadline.
+    queue_nodes: std.ArrayList(QueueNode) = .empty,
+    queue_free: u32 = none_u32,
+    source_queues: std.AutoHashMap(u64, SourceQueue),
+    retry_heap: std.ArrayList(RetryItem) = .empty,
+    orphan_owners: std.ArrayList(u64) = .empty,
+    activating_queue: bool = false,
+    queue_dirty: bool = false,
+    activation_work: bool = false,
     dead: std.ArrayList(*Peer) = .empty,
     move_cookie: u32 = 0,
     /// The replicated tree's fsid in kmod encoding (f_fsid pair — NOT
@@ -703,7 +785,7 @@ pub const Daemon = struct {
     manifest_cache_order: std.ArrayList(ManifestKey) = .empty,
     /// Paths with a manifest job on the completion worker, and the node IDs
     /// waiting for it (peers can disconnect mid-compute).
-    manifest_inflight: std.StringHashMap(std.ArrayList(u64)),
+    manifest_inflight: std.StringHashMap(PendingManifest),
     /// D37 observability counters.
     rdc_lit_bytes: u64 = 0,
     rdc_copy_bytes: u64 = 0,
@@ -760,8 +842,9 @@ pub const Daemon = struct {
             .evq = .{ .alloc = alloc, .wake_wr = wake_wr },
             .wake_rd = wake_rd,
             .incoming = std.StringHashMap(Incoming).init(alloc),
+            .source_queues = std.AutoHashMap(u64, SourceQueue).init(alloc),
             .pending_hash = std.StringHashMap(bool).init(alloc),
-            .manifest_inflight = std.StringHashMap(std.ArrayList(u64)).init(alloc),
+            .manifest_inflight = std.StringHashMap(PendingManifest).init(alloc),
             .manifest_cache = std.AutoHashMap(ManifestKey, CachedManifest).init(alloc),
             .tls_ctx = tls_ctx,
             .rate_limit = cfg.rate_limit,
@@ -814,6 +897,36 @@ pub const Daemon = struct {
             self.stageChange(@intCast(p.fd), c_event.EVFILT_WRITE, c_event.EV_ADD | c_event.EV_CLEAR, p);
     }
 
+    fn onPeerLost(self: *Daemon, p: *Peer) void {
+        const source_id = p.node_id;
+        while (p.active_fetches.items.len > 0) {
+            var pbuf: [contentset.max_path_len]u8 = undefined;
+            const held = p.active_fetches.items[0];
+            if (held.len > pbuf.len) {
+                const rm = p.active_fetches.orderedRemove(0);
+                self.alloc.free(rm);
+                continue;
+            }
+            @memcpy(pbuf[0..held.len], held);
+            const path = pbuf[0..held.len];
+            if (self.incoming.getPtr(path)) |inc| {
+                if (inc.completing) {
+                    _ = self.releaseActiveSlot(path, inc, false);
+                } else {
+                    self.failFetch(path, source_id, "peer lost");
+                }
+            } else {
+                const rm = p.active_fetches.orderedRemove(0);
+                self.alloc.free(rm);
+            }
+            if (p.active_fetches.items.len > 0 and std.mem.eql(u8, p.active_fetches.items[0], path)) {
+                // Defensive progress guarantee: never spin on one path.
+                const rm = p.active_fetches.orderedRemove(0);
+                self.alloc.free(rm);
+            }
+        }
+    }
+
     fn dropPeer(self: *Daemon, p: *Peer, now_ms: i64, why: []const u8) void {
         if (p.state == .closed) return;
         var abuf: [64]u8 = undefined;
@@ -821,6 +934,8 @@ pub const Daemon = struct {
             p.name(), why, if (p.outbound) "outbound" else "inbound", p.remoteText(&abuf),
         });
         if (p.fd >= 0) self.purgeChanges(p.fd);
+        p.state = .closed; // keep scheduler callbacks from reusing the dying conn
+        if (p.active_fetches.items.len > 0) self.onPeerLost(p);
         p.disconnected(now_ms);
         // Inbound peers are ephemeral.
         if (!p.outbound) self.forgetPeer(p);
@@ -875,58 +990,12 @@ pub const Daemon = struct {
         self.moveFetches(id);
     }
 
-    /// Continue every fetch from node `id` with another source.
+    /// Retry/continue fetches after a member removal.  Queued fetches are
+    /// source-independent; active ones on the peer were requeued by
+    /// dropPeer, so just pump activation with the remaining peers.
     fn moveFetches(self: *Daemon, id: u64) void {
-        if (id == 0) return;
-        var paths: std.ArrayList([]u8) = .empty;
-        defer {
-            for (paths.items) |path| self.alloc.free(path);
-            paths.deinit(self.alloc);
-        }
-        var it = self.incoming.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.completing or e.value_ptr.source() != id) continue;
-            const path = self.alloc.dupe(u8, e.key_ptr.*) catch return; // the stall sweep recovers the rest
-            paths.append(self.alloc, path) catch {
-                self.alloc.free(path);
-                return;
-            };
-        }
-        for (paths.items) |path| {
-            if (self.switchSource(path)) continue;
-            log(.warn, "fetch {s}: source removed and no other peer to ask; aborting", .{path});
-            self.abortIncoming(path);
-        }
-    }
-
-    /// Continue a fetch from a ready peer that has not been tried.  False
-    /// when there is none.
-    fn switchSource(self: *Daemon, path: []const u8) bool {
-        const alt = self.pickAlternateSource(path) orelse return false;
-        const inc = self.incoming.getPtr(path) orelse return false;
-        inc.deadline_ms = peer_mod.nowMs() + fetch_timeout_ms;
-        if (inc.rdc) |*plan| {
-            // D37: the chunk plan restarts against the new source (staged
-            // sparse bytes are discarded; copies re-verify locally).
-            log(.info, "rdc fetch {s} v=({x},{d}): source fallback to {s} (manifest restart)", .{
-                path, inc.ver.origin, inc.ver.seq, alt.name(),
-            });
-            plan.deinit(self.alloc);
-            inc.rdc = RdcFetch{ .plan_id = self.rdc_plan_seq };
-            self.rdc_plan_seq +%= 1;
-            self.inst.abortFetch(path);
-            self.inst.beginFetch(path, inc.*, true) catch return false;
-            self.pushTo(alt, .{ .chunk_req = .{ .ver = inc.ver, .path = path } });
-            return true;
-        }
-        // Same version, so the staged bytes stay; the final hash verifies
-        // the assembly.  D36: the window reseeds at the staged tail.
-        inc.req_hi = self.inst.fetchOffset(path);
-        log(.info, "fetch {s} v=({x},{d}): source fallback to {s} at offset {d}", .{
-            path, inc.ver.origin, inc.ver.seq, alt.name(), inc.req_hi,
-        });
-        self.fillFetchWindow(alt, path);
-        return true;
+        _ = id;
+        self.activateAll();
     }
 
     fn reapDead(self: *Daemon) void {
@@ -1155,6 +1224,27 @@ pub const Daemon = struct {
             // pass, not for a kqueue event (EVFILT_WRITE only fires on
             // space transitions, so a parked peer gets none).
             if (p.parked(self.rate_limit)) best = @min(best, rl_wake_ms);
+            if (p.state == .ready and p.active_fetches.items.len > 0) {
+                const due = p.last_rx_ms + fetch_timeout_ms;
+                if (due > now) best = @min(best, due - now);
+                for (p.active_fetches.items) |path| {
+                    const inc = self.incoming.getPtr(path) orelse continue;
+                    if (!inc.active or inc.completing) continue;
+                    if (inc.deadline_ms > now) best = @min(best, inc.deadline_ms - now);
+                }
+            }
+        }
+        if (self.retry_heap.items.len > 0) {
+            const due = self.retry_heap.items[0].at_ms;
+            best = @min(best, if (due > now) due - now else 1);
+        }
+        if (self.activation_work) best = @min(best, 1);
+        var mit = self.manifest_inflight.iterator();
+        while (mit.next()) |e| {
+            for (e.value_ptr.waiters.items) |w| {
+                const due = w.last_ms + manifest_heartbeat_ms;
+                if (due > now) best = @min(best, due - now);
+            }
         }
         if (self.need_rescan)
             best = @min(best, @max(self.last_rescan_ms + rescan_cooldown_ms - now, 0));
@@ -1522,8 +1612,7 @@ pub const Daemon = struct {
             if (!completing) switch (contentset.relate(ver, iv)) {
                 .newer, .conflict_incoming_wins => {
                     log(.info, "aborting losing fetch {s} v=({x},{d})", .{ path, iv.origin, iv.seq });
-                    self.inst.abortFetch(path);
-                    if (self.incoming.fetchRemove(path)) |kv| self.freeIncoming(kv);
+                    self.abortIncoming(path);
                 },
                 else => {},
             };
@@ -1975,6 +2064,7 @@ pub const Daemon = struct {
                 log(.info, "peer {s} handshake OK ({s}, id={x})", .{ p.name(), if (p.outbound) "outbound" else "inbound", p.node_id });
                 if (self.dedupMesh(p, now)) return; // p lost the dedup
                 self.sendResyncReq(p, false);
+                self.activateAll();
             },
             .announce => |m| self.onAnnounce(p, m),
             .fetch_req => |m| self.onFetchReq(p, m),
@@ -1999,29 +2089,34 @@ pub const Daemon = struct {
                 // completing fetch belongs to the worker.
                 const cur = self.incoming.get(m.path) orelse return;
                 if (!cur.ver.eql(m.ver) or cur.completing) return;
+                if (!cur.active or cur.source() != p.node_id) return;
                 // D37: the source refused to cut a manifest — restart the
                 // SAME attempt as a plain whole-file pull.
                 if (m.code == nack_no_rdc) {
                     if (self.incoming.getPtr(m.path)) |mp| {
                         if (mp.rdc != null) {
                             log(.info, "rdc {s}: source declined manifest; downgrading to whole-file pull", .{m.path});
+                            p.fetch_outstanding -|= mp.outstanding;
+                            mp.outstanding = 0;
                             if (mp.rdc) |*rs| rs.deinit(self.alloc);
                             mp.rdc = null;
                             mp.rdc_disabled = true;
                             self.inst.abortFetch(m.path);
-                            self.inst.beginFetch(m.path, mp.*, false) catch return;
+                            self.inst.beginFetch(m.path, mp.*, false) catch {
+                                self.failFetch(m.path, p.node_id, "beginFetch after no-rdc failed");
+                                return;
+                            };
                             mp.req_hi = 0;
-                            mp.deadline_ms = now + fetch_timeout_ms;
-                            self.fillFetchWindow(p, m.path);
+                            self.noteFetchProgress(p, mp);
+                            self.pumpPeer(p);
                         }
                     }
                     return;
                 }
-                // Gap #10 source-selection: the announce source doesn't hold
-                // the content, so ask another ready peer.
-                if (m.code == nack_missing and self.switchSource(m.path)) return;
+                // Gap #10 source-selection: try another source first, then
+                // retry this file.  Never a mesh-wide RESYNC.
                 if (m.code == nack_missing or m.code == nack_stale)
-                    self.abortIncoming(m.path);
+                    self.failFetch(m.path, p.node_id, if (m.code == nack_missing) "NACK missing" else "NACK stale");
             },
         }
     }
@@ -2082,8 +2177,8 @@ pub const Daemon = struct {
                     meta.mode = m.mode;
                     meta.mtime_sec = m.mtime_sec;
                     meta.mtime_nsec = m.mtime_nsec;
-                    meta.deadline_ms = peer_mod.nowMs() + fetch_timeout_ms;
                     self.inst.updateFetchMeta(m.path, m.size, m.sha256, m.mode, m.mtime_sec, m.mtime_nsec);
+                    if (p.state == .ready) self.noteFetchProgress(p, meta);
                     return;
                 }
             }
@@ -2094,7 +2189,11 @@ pub const Daemon = struct {
         // complete() gave for free (V1 installing while V2 is announced).
         if (self.incoming.get(m.path)) |inc| {
             switch (contentset.relate(m.ver, inc.ver)) {
-                .same, .older, .conflict_stored_wins => return,
+                .same, .older => {
+                    self.noteFetchDemand(p, m.path);
+                    return;
+                },
+                .conflict_stored_wins => return,
                 else => {},
             }
         }
@@ -2153,76 +2252,638 @@ pub const Daemon = struct {
         self.startFetchHold(p, path, ver, size, sha, mode, mtime_sec, mtime_nsec, 0);
     }
 
+    /// Queue fetch metadata only.  Source selection, staging descriptor and
+    /// RDC plan happen on activation.
     fn startFetchHold(self: *Daemon, p: *Peer, path: []const u8, ver: Version, size: u64, sha: [32]u8, mode: u16, mtime_sec: i64, mtime_nsec: u32, hold_seq: u64) void {
         if (!self.holdEntry(p, path, hold_seq, ver)) return;
-        var meta = Incoming{ .ver = ver, .size = size, .sha256 = sha, .mode = mode, .mtime_sec = mtime_sec, .mtime_nsec = mtime_nsec, .deadline_ms = peer_mod.nowMs() + fetch_timeout_ms };
-        // Gap #10: the announce/resync source is always the FIRST choice.
-        meta.markTried(p.node_id);
+        var old_pump: ?*Peer = null;
+        var restarted = false;
+        var was_completing = false;
+        if (self.incoming.getPtr(path)) |old| {
+            restarted = old.ver.eql(ver) or old.restarted;
+            was_completing = old.completing;
+            if (old.active) {
+                old_pump = self.cancelActiveFetch(path, old);
+            } else if (old.rdc) |*rs| {
+                rs.deinit(self.alloc);
+                old.rdc = null;
+            }
+            self.detachFetch(path, old);
+        }
+        if (!was_completing and self.inst.fetchInProgress(path))
+            self.inst.abortFetch(path);
+
         const gop = self.incoming.getOrPut(path) catch return;
         if (!gop.found_existing)
             gop.key_ptr.* = self.alloc.dupe(u8, path) catch return;
-        gop.value_ptr.* = meta;
-
-        // A fetch already in flight for this path is stale by definition
-        // (this announce carries the version we actually want now).
-        if (self.inst.fetchInProgress(path))
-            self.inst.abortFetch(path);
-        if (self.incoming.getPtr(path)) |mp| {
-            if (mp.rdc) |*rs| rs.deinit(self.alloc);
-            mp.rdc = null;
-        }
-        const use_rdc = self.rdc_enabled and !meta.rdc_disabled and
-            size != std.math.maxInt(u64) and size >= self.rdc_min;
-        self.inst.beginFetch(path, meta, use_rdc) catch |err| {
-            log(.warn, "beginFetch {s}: {s}", .{ path, @errorName(err) });
-            return;
+        const key = gop.key_ptr.*;
+        gop.value_ptr.* = Incoming{
+            .ver = ver,
+            .size = size,
+            .sha256 = sha,
+            .mode = mode,
+            .mtime_sec = mtime_sec,
+            .mtime_nsec = mtime_nsec,
+            .deadline_ms = 0,
+            .active = false,
+            .hint_id = p.node_id,
+            .restarted = restarted,
         };
-        if (self.incoming.getPtr(path)) |mp| {
-            if (use_rdc) {
-                mp.rdc = RdcFetch{};
-                mp.rdc.?.plan_id = self.rdc_plan_seq;
-                self.rdc_plan_seq +%= 1;
-                log(.info, "rdc fetch {s} v=({x},{d}) size={d}: requesting manifest", .{ path, ver.origin, ver.seq, size });
-                self.pushTo(p, .{ .chunk_req = .{ .ver = ver, .path = path } });
-            } else {
-                mp.req_hi = 0;
-                self.fillFetchWindow(p, path);
+        self.dispatchFetch(path, key);
+        self.activateAll();
+        if (old_pump) |q| {
+            if (q.state == .ready) self.pumpPeer(q);
+        }
+    }
+
+    /// Retarget a queued or active fetch to a renamed path, keeping its
+    /// metadata and failure retry state.
+    fn retargetFetch(self: *Daemon, p: *Peer, old_path: []const u8, new_path: []const u8, new_ver: Version) bool {
+        const inc = self.incoming.get(old_path) orelse return false;
+        if (inc.completing) return false;
+        const meta = inc;
+        self.abortIncoming(old_path);
+        self.releaseWmHolds(old_path, new_ver);
+        self.startFetch(p, new_path, new_ver, meta.size, meta.sha256, meta.mode, meta.mtime_sec, meta.mtime_nsec);
+        if (self.incoming.getPtr(new_path)) |ni| {
+            ni.retries = meta.retries;
+            ni.rdc_disabled = meta.rdc_disabled;
+            ni.retry_backoff_ms = meta.retry_backoff_ms;
+        }
+        return true;
+    }
+
+    fn storedKey(self: *Daemon, path: []const u8) []const u8 {
+        return self.incoming.getKey(path) orelse path;
+    }
+
+    fn newQueueNode(self: *Daemon, owner_id: u64, path: []const u8) !u32 {
+        if (self.queue_free != none_u32) {
+            const idx = self.queue_free;
+            self.queue_free = self.queue_nodes.items[idx].next;
+            self.queue_nodes.items[idx] = .{ .path = path, .owner_id = owner_id };
+            return idx;
+        }
+        const idx: u32 = @intCast(self.queue_nodes.items.len);
+        try self.queue_nodes.append(self.alloc, .{ .path = path, .owner_id = owner_id });
+        return idx;
+    }
+
+    fn freeQueueNode(self: *Daemon, idx: u32) void {
+        self.queue_nodes.items[idx] = .{ .next = self.queue_free };
+        self.queue_free = idx;
+    }
+
+    fn enqueueFetch(self: *Daemon, owner_id: u64, inc: *Incoming, path: []const u8) bool {
+        if (inc.queue_node != none_u32) return true;
+        const key = self.storedKey(path);
+        const node = self.newQueueNode(owner_id, key) catch return false;
+        const gop = self.source_queues.getOrPut(owner_id) catch {
+            self.freeQueueNode(node);
+            return false;
+        };
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const q = gop.value_ptr;
+        self.queue_nodes.items[node].prev = q.tail;
+        if (q.tail != none_u32)
+            self.queue_nodes.items[q.tail].next = node
+        else
+            q.head = node;
+        q.tail = node;
+        q.count += 1;
+        inc.queue_node = node;
+        return true;
+    }
+
+    fn removeQueueNodeRaw(self: *Daemon, idx: u32) void {
+        if (idx == none_u32) return;
+        const node = self.queue_nodes.items[idx];
+        if (self.source_queues.getPtr(node.owner_id)) |q| {
+            if (node.prev != none_u32)
+                self.queue_nodes.items[node.prev].next = node.next
+            else
+                q.head = node.next;
+            if (node.next != none_u32)
+                self.queue_nodes.items[node.next].prev = node.prev
+            else
+                q.tail = node.prev;
+            q.count -= 1;
+            if (q.count == 0) _ = self.source_queues.remove(node.owner_id);
+        }
+        self.freeQueueNode(idx);
+    }
+
+    fn popQueuePath(self: *Daemon, owner_id: u64) ?[]const u8 {
+        const q = self.source_queues.getPtr(owner_id) orelse return null;
+        const idx = q.head;
+        if (idx == none_u32) return null;
+        const path = self.queue_nodes.items[idx].path;
+        self.removeQueueNodeRaw(idx);
+        return path;
+    }
+
+    fn retryUpdateIndex(self: *Daemon, item: RetryItem, idx: usize) void {
+        if (self.incoming.getPtr(item.path)) |p| p.retry_index = @intCast(idx);
+    }
+
+    fn retrySiftUp(self: *Daemon, start: usize) void {
+        var i = start;
+        const item = self.retry_heap.items[i];
+        while (i > 0) {
+            const parent = (i - 1) >> 1;
+            const pit = self.retry_heap.items[parent];
+            if (item.at_ms >= pit.at_ms) break;
+            self.retry_heap.items[i] = pit;
+            self.retryUpdateIndex(pit, i);
+            i = parent;
+        }
+        self.retry_heap.items[i] = item;
+        self.retryUpdateIndex(item, i);
+    }
+
+    fn retrySiftDown(self: *Daemon, start: usize) void {
+        var i = start;
+        const n = self.retry_heap.items.len;
+        const item = self.retry_heap.items[i];
+        while (true) {
+            var child = 2 * i + 1;
+            if (child >= n) break;
+            if (child + 1 < n and self.retry_heap.items[child + 1].at_ms < self.retry_heap.items[child].at_ms)
+                child += 1;
+            const cit = self.retry_heap.items[child];
+            if (cit.at_ms >= item.at_ms) break;
+            self.retry_heap.items[i] = cit;
+            self.retryUpdateIndex(cit, i);
+            i = child;
+        }
+        self.retry_heap.items[i] = item;
+        self.retryUpdateIndex(item, i);
+    }
+
+    fn retryArm(self: *Daemon, path: []const u8, inc: *Incoming, at_ms: i64) bool {
+        if (inc.retry_index != none_u32) return true;
+        const key = self.storedKey(path);
+        const idx = self.retry_heap.items.len;
+        self.retry_heap.append(self.alloc, .{ .at_ms = at_ms, .path = key }) catch return false;
+        inc.retry_index = @intCast(idx);
+        inc.retry_at_ms = at_ms;
+        self.retrySiftUp(idx);
+        return true;
+    }
+
+    fn retryRemoveIndexRaw(self: *Daemon, idx: usize, removed_path: []const u8) void {
+        if (idx >= self.retry_heap.items.len) return;
+        if (self.incoming.getPtr(removed_path)) |p| {
+            if (p.retry_index == idx) {
+                p.retry_index = none_u32;
+                p.retry_at_ms = 0;
             }
         }
+        const last = self.retry_heap.items.len - 1;
+        if (idx != last)
+            self.retry_heap.items[idx] = self.retry_heap.items[last];
+        self.retry_heap.shrinkRetainingCapacity(last);
+        if (idx == last) return;
+        self.retryUpdateIndex(self.retry_heap.items[idx], idx);
+        if (idx > 0 and self.retry_heap.items[idx].at_ms < self.retry_heap.items[(idx - 1) >> 1].at_ms)
+            self.retrySiftUp(idx)
+        else
+            self.retrySiftDown(idx);
     }
 
-    /// Receiver-driven pull with a pipelined window (D36): keep up to
-    /// fetch_window bytes requested-but-undelivered per fetch.  Chunks
-    /// arrive in request order over the ordered conn — the installer's
-    /// strict-offset staging (`GapInFetch`) already enforces that — so
-    /// the window is pure depth.  Drives the whole window again after
-    /// every arrival; a stall/timeout/fallback path reseeds req_hi at
-    /// the staged tail and re-windows from there.
-    fn fillFetchWindow(self: *Daemon, p: *Peer, path: []const u8) void {
-        const meta = self.incoming.getPtr(path) orelse return;
-        if (meta.rdc != null) return; // D37: literal windows run off driveRdc
-        const ver = meta.ver;
-        const staged = self.inst.fetchOffset(path);
-        while (meta.req_hi < meta.size and meta.req_hi -| staged < self.fetch_window) {
-            if (p.state != .ready) return; // the stall sweep / next arrival re-drives
-            self.pushTo(p, .{ .fetch_req = .{ .ver = ver, .offset = meta.req_hi, .len = installer.chunk_size, .path = path } });
-            meta.req_hi +|= installer.chunk_size;
+    fn retryPopMin(self: *Daemon) ?RetryItem {
+        if (self.retry_heap.items.len == 0) return null;
+        const item = self.retry_heap.items[0];
+        if (self.incoming.getPtr(item.path)) |p| {
+            p.retry_index = none_u32;
+            p.retry_at_ms = 0;
+        }
+        const last = self.retry_heap.items.len - 1;
+        if (last > 0) {
+            self.retry_heap.items[0] = self.retry_heap.items[last];
+            self.retry_heap.shrinkRetainingCapacity(last);
+            self.retryUpdateIndex(self.retry_heap.items[0], 0);
+            self.retrySiftDown(0);
+        } else {
+            self.retry_heap.shrinkRetainingCapacity(0);
+        }
+        return item;
+    }
+
+    fn detachFetch(self: *Daemon, path: []const u8, inc: *Incoming) void {
+        if (inc.queue_node != none_u32) {
+            self.removeQueueNodeRaw(inc.queue_node);
+            inc.queue_node = none_u32;
+        }
+        if (inc.retry_index != none_u32) {
+            self.retryRemoveIndexRaw(inc.retry_index, path);
+            inc.retry_index = none_u32;
+            inc.retry_at_ms = 0;
         }
     }
 
-    /// Gap #10: pick a fallback source for a fetch whose current source
-    /// NACKed with nack_missing.  Any converged peer can serve (full mesh,
-    /// no relaying); the tried-list prevents loops.  null = every ready
-    /// peer already tried (caller falls back to the abort/stall path).
-    fn pickAlternateSource(self: *Daemon, path: []const u8) ?*Peer {
-        const inc = self.incoming.getPtr(path) orelse return null;
+    fn knownHolder(self: *Daemon, p: *Peer, path: []const u8, ver: Version) bool {
+        _ = self;
+        if (p.wm_holds.get(path)) |h| return h.ver.eql(ver);
+        return false;
+    }
+
+    /// Choose the source peer for a queued fetch.  The announcing peer wins
+    /// whenever it is still ready and untried; other peers are used while it
+    /// is busy only if one is a known holder (matching watermark hold), and
+    /// any untried ready peer is allowed once it failed or is gone.
+    fn chooseSourceFor(self: *Daemon, inc: *Incoming, path: []const u8) ?*Peer {
+        if (inc.hint_id != 0 and !inc.wasTried(inc.hint_id)) {
+            if (self.readyPeer(inc.hint_id)) |hint| {
+                if (hint.active_fetches.items.len < max_active_fetches_per_peer) return hint;
+                for (self.peers.items) |p| {
+                    if (p == hint or p.state != .ready) continue;
+                    if (inc.wasTried(p.node_id)) continue;
+                    if (p.active_fetches.items.len >= max_active_fetches_per_peer) continue;
+                    if (self.knownHolder(p, path, inc.ver)) return p;
+                }
+                return hint;
+            }
+        }
+        var fallback: ?*Peer = null;
+        for (self.peers.items) |p| {
+            if (p.state != .ready) continue;
+            if (inc.wasTried(p.node_id)) continue;
+            if (self.knownHolder(p, path, inc.ver)) {
+                if (p.active_fetches.items.len < max_active_fetches_per_peer) return p;
+                if (fallback == null) fallback = p;
+            } else if (fallback == null) {
+                fallback = p;
+            } else if (fallback.?.active_fetches.items.len >= max_active_fetches_per_peer and
+                p.active_fetches.items.len < max_active_fetches_per_peer)
+            {
+                fallback = p;
+            }
+        }
+        return fallback;
+    }
+
+    fn armRetry(self: *Daemon, path: []const u8, why: []const u8) void {
+        const inc = self.incoming.getPtr(path) orelse return;
+        const now = peer_mod.nowMs();
+        inc.retry_at_ms = now + inc.retry_backoff_ms;
+        inc.retry_backoff_ms = @min(inc.retry_backoff_ms * 2, retry_delay_max_ms);
+        if (self.retryArm(path, inc, inc.retry_at_ms)) {
+            log(.warn, "fetch {s} failed ({s}); retry in {d}ms", .{ path, why, inc.retry_at_ms - now });
+        } else {
+            log(.err, "fetch {s}: cannot arm retry", .{path});
+        }
+    }
+
+    /// Put an eligible (not active, not queued, not armed) fetch into its
+    /// chosen source peer's FIFO, or schedule its backoff.
+    fn dispatchFetch(self: *Daemon, path: []const u8, key: []const u8) void {
+        const inc = self.incoming.getPtr(path) orelse return;
+        if (inc.active or inc.completing) return;
+        if (inc.queue_node != none_u32 or inc.retry_index != none_u32) return;
+        if (self.chooseSourceFor(inc, path)) |src| {
+            if (!self.enqueueFetch(src.node_id, inc, key)) {
+                log(.err, "fetch {s}: cannot queue metadata", .{path});
+                self.armRetry(path, "queue allocation failed");
+            }
+            return;
+        }
+        var any_ready = false;
         for (self.peers.items) |q| {
-            if (q.state != .ready) continue;
-            if (inc.wasTried(q.node_id)) continue;
-            inc.markTried(q.node_id);
-            return q;
+            if (q.state == .ready) {
+                any_ready = true;
+                break;
+            }
         }
-        return null;
+        if (any_ready) {
+            self.armRetry(path, "all sources tried");
+            return;
+        }
+        const owner = if (inc.hint_id != 0) inc.hint_id else inc.source();
+        if (owner != 0 and self.enqueueFetch(owner, inc, key)) return;
+        self.armRetry(path, "no source available");
+    }
+
+    /// A repeated announce or RESYNC entry for a queued fetch is a retry
+    /// event; an active/completing fetch is left running unchanged.
+    fn noteFetchDemand(self: *Daemon, p: *Peer, path: []const u8) void {
+        const inc = self.incoming.getPtr(path) orelse return;
+        if (inc.active or inc.completing) return;
+        self.detachFetch(path, inc);
+        inc.retry_at_ms = 0;
+        inc.tried_n = 0;
+        inc.hint_id = p.node_id;
+        const key = self.storedKey(path);
+        self.dispatchFetch(path, key);
+        self.activateAll();
+    }
+
+    fn activateAll(self: *Daemon) void {
+        if (self.activating_queue) {
+            self.queue_dirty = true;
+            return;
+        }
+        self.activating_queue = true;
+        defer self.activating_queue = false;
+        var budget = max_activations_per_pass;
+        while (true) {
+            self.queue_dirty = false;
+            const before = budget;
+            self.activatePass(&budget);
+            if (budget == 0) {
+                self.activation_work = true;
+                return;
+            }
+            if (!self.queue_dirty or budget == before) break;
+        }
+        self.activation_work = false;
+    }
+
+    fn activatePass(self: *Daemon, budget: *usize) void {
+        // Each ready peer drains its own source FIFO up to active capacity.
+        for (self.peers.items) |p| {
+            if (p.state != .ready) continue;
+            while (budget.* > 0 and p.state == .ready and
+                p.active_fetches.items.len < max_active_fetches_per_peer)
+            {
+                const path = self.popQueuePath(p.node_id) orelse break;
+                const inc = self.incoming.getPtr(path) orelse continue;
+                if (inc.active or inc.completing) continue;
+                inc.queue_node = none_u32;
+                budget.* -= 1;
+                _ = self.activateFetch(p, inc, path);
+            }
+            if (budget.* == 0) return;
+        }
+        // Orphaned source queues (announcing/source peer gone) may drain
+        // onto any ready peer with capacity.
+        while (budget.* > 0) {
+            self.orphan_owners.clearRetainingCapacity();
+            var it = self.source_queues.iterator();
+            while (it.next()) |e| {
+                const owner = e.key_ptr.*;
+                if (self.readyPeer(owner) == null)
+                    self.orphan_owners.append(self.alloc, owner) catch {};
+            }
+            if (self.orphan_owners.items.len == 0) return;
+            var progressed = false;
+            for (self.orphan_owners.items) |owner| {
+                const q = self.source_queues.getPtr(owner) orelse continue;
+                const head_idx = q.head;
+                if (head_idx == none_u32) continue;
+                const path = self.queue_nodes.items[head_idx].path;
+                const inc = self.incoming.getPtr(path) orelse {
+                    self.removeQueueNodeRaw(head_idx);
+                    progressed = true;
+                    break;
+                };
+                if (inc.active or inc.completing) {
+                    self.removeQueueNodeRaw(head_idx);
+                    inc.queue_node = none_u32;
+                    progressed = true;
+                    break;
+                }
+                const target = self.chooseSourceFor(inc, path) orelse continue;
+                if (target.state != .ready or target.active_fetches.items.len >= max_active_fetches_per_peer) continue;
+                self.removeQueueNodeRaw(head_idx);
+                inc.queue_node = none_u32;
+                budget.* -= 1;
+                _ = self.activateFetch(target, inc, path);
+                progressed = true;
+                break;
+            }
+            if (!progressed) return;
+        }
+    }
+
+    fn activateFetch(self: *Daemon, p: *Peer, inc: *Incoming, path: []const u8) bool {
+        if (p.state != .ready or inc.active or inc.completing) return false;
+        if (p.active_fetches.items.len >= max_active_fetches_per_peer) return false;
+        const owned = self.alloc.dupe(u8, path) catch return false;
+        const now = peer_mod.nowMs();
+        const was_empty = p.active_fetches.items.len == 0;
+        p.active_fetches.append(self.alloc, owned) catch {
+            self.alloc.free(owned);
+            return false;
+        };
+        if (was_empty) p.last_rx_ms = now;
+        if (inc.rdc) |*rs| rs.deinit(self.alloc);
+        inc.rdc = null;
+        inc.active = true;
+        inc.outstanding = 0;
+        inc.req_hi = 0;
+        inc.markTried(p.node_id);
+        inc.deadline_ms = now + fetch_timeout_ms;
+        inc.progress_rx_bytes = p.rx_bytes_total;
+        inc.retry_at_ms = 0;
+        const use_rdc = self.rdc_enabled and !inc.rdc_disabled and
+            inc.size != std.math.maxInt(u64) and inc.size >= self.rdc_min;
+        self.inst.beginFetch(path, inc.*, use_rdc) catch {
+            self.removeActivePath(p, path, inc);
+            inc.active = false;
+            inc.restarted = true;
+            self.armRetry(path, "beginFetch failed");
+            return false;
+        };
+        if (use_rdc) {
+            inc.rdc = RdcFetch{ .plan_id = self.rdc_plan_seq, .restarted = inc.restarted };
+            self.rdc_plan_seq +%= 1;
+            log(.info, "rdc fetch {s} v=({x},{d}) size={d}: requesting manifest", .{ path, inc.ver.origin, inc.ver.seq, inc.size });
+            self.noteFetchRequest(p, inc);
+            if (p.state == .ready) self.pushTo(p, .{ .chunk_req = .{ .ver = inc.ver, .path = path } });
+        } else {
+            self.pumpPeer(p);
+        }
+        return p.state == .ready and inc.active;
+    }
+
+    fn removeActivePath(self: *Daemon, p: *Peer, path: []const u8, inc: *Incoming) void {
+        var idx: usize = 0;
+        while (idx < p.active_fetches.items.len) : (idx += 1) {
+            if (std.mem.eql(u8, p.active_fetches.items[idx], path)) {
+                const rm = p.active_fetches.orderedRemove(idx);
+                self.alloc.free(rm);
+                break;
+            }
+        }
+        p.fetch_outstanding -|= inc.outstanding;
+        inc.outstanding = 0;
+        if (p.active_fetches.items.len == 0 or p.fetch_rr >= p.active_fetches.items.len) p.fetch_rr = 0;
+    }
+
+    /// Remove the fetch from its peer's active list and release its byte
+    /// budget.  Returns the peer so the caller can pump the next request.
+    fn releaseActiveSlot(self: *Daemon, path: []const u8, inc: *Incoming, deinit_plan: bool) ?*Peer {
+        var found: ?*Peer = null;
+        for (self.peers.items) |q| {
+            var idx: usize = 0;
+            while (idx < q.active_fetches.items.len) : (idx += 1) {
+                if (std.mem.eql(u8, q.active_fetches.items[idx], path)) {
+                    const rm = q.active_fetches.orderedRemove(idx);
+                    self.alloc.free(rm);
+                    q.fetch_outstanding -|= inc.outstanding;
+                    if (q.active_fetches.items.len == 0 or q.fetch_rr >= q.active_fetches.items.len) q.fetch_rr = 0;
+                    found = q;
+                    break;
+                }
+            }
+            if (found != null) break;
+        }
+        inc.outstanding = 0;
+        inc.active = false;
+        if (deinit_plan) {
+            if (inc.rdc) |*rs| rs.deinit(self.alloc);
+            inc.rdc = null;
+        }
+        return found;
+    }
+
+    fn cancelActiveFetch(self: *Daemon, path: []const u8, inc: *Incoming) ?*Peer {
+        if (!inc.active) {
+            if (inc.rdc) |*rs| rs.deinit(self.alloc);
+            inc.rdc = null;
+            return null;
+        }
+        const q = self.releaseActiveSlot(path, inc, true);
+        self.inst.abortFetch(path);
+        return q;
+    }
+
+    fn peerFetchBudget(self: *const Daemon) u64 {
+        return @max(@as(u64, installer.chunk_size), self.fetch_window);
+    }
+
+    fn noteFetchRequest(self: *Daemon, p: *Peer, inc: *Incoming) void {
+        _ = self;
+        inc.progress_rx_bytes = p.rx_bytes_total;
+    }
+
+    fn noteFetchProgress(self: *Daemon, p: *Peer, inc: *Incoming) void {
+        _ = self;
+        const now = peer_mod.nowMs();
+        inc.deadline_ms = now + fetch_timeout_ms;
+        inc.progress_rx_bytes = p.rx_bytes_total;
+        inc.retry_backoff_ms = retry_delay_initial_ms;
+    }
+
+    fn noteFetchDelivered(self: *Daemon, p: *Peer, inc: *Incoming, len: usize) void {
+        _ = self;
+        const n = @min(inc.outstanding, @as(u64, len));
+        inc.outstanding -= n;
+        p.fetch_outstanding -|= n;
+    }
+
+    /// Round-robin chunk pump under the per-peer byte budget and fair
+    /// per-fetch share.
+    fn pumpPeer(self: *Daemon, p: *Peer) void {
+        if (p.state != .ready) return;
+        const budget = self.peerFetchBudget();
+        var rounds: usize = 0;
+        while (p.state == .ready and p.fetch_outstanding < budget and p.active_fetches.items.len > 0 and rounds < 4096) : (rounds += 1) {
+            const active_n = p.active_fetches.items.len;
+            const share = @max(@as(u64, installer.chunk_size), budget / @as(u64, @intCast(active_n)));
+            var issued = false;
+            var tries: usize = 0;
+            while (tries < active_n and p.state == .ready and p.fetch_outstanding < budget) : (tries += 1) {
+                if (p.active_fetches.items.len == 0) break;
+                if (p.fetch_rr >= p.active_fetches.items.len) p.fetch_rr = 0;
+                const idx = p.fetch_rr;
+                const path = p.active_fetches.items[idx];
+                p.fetch_rr = if (idx + 1 >= p.active_fetches.items.len) 0 else idx + 1;
+                const inc = self.incoming.getPtr(path) orelse continue;
+                if (!inc.active or inc.completing or inc.source() != p.node_id) continue;
+                if (inc.outstanding >= share) continue;
+                const cap = @min(budget - p.fetch_outstanding, share - inc.outstanding);
+                if (cap == 0) continue;
+                if (self.issueNextChunk(p, inc, path, cap) > 0) issued = true;
+            }
+            if (!issued) break;
+        }
+    }
+
+    fn issueNextChunk(self: *Daemon, p: *Peer, inc: *Incoming, path: []const u8, cap: u64) u64 {
+        if (cap == 0 or p.state != .ready) return 0;
+        if (inc.rdc) |*rs| {
+            if (!rs.manifest_done) return 0;
+            while (rs.lit_plan.items.len > 0 and rs.lit_plan.items[0].next >= rs.lit_plan.items[0].end)
+                _ = rs.lit_plan.orderedRemove(0);
+            if (rs.lit_plan.items.len == 0) return 0;
+            const range = &rs.lit_plan.items[0];
+            const remain = range.end - range.next;
+            const piece_u64 = @min(@min(@as(u64, installer.chunk_size), remain), cap);
+            if (piece_u64 == 0) return 0;
+            const piece: u32 = @intCast(piece_u64);
+            const off = range.next;
+            rs.lit_out.append(self.alloc, .{ .off = off, .len = piece }) catch return 0;
+            range.next += piece;
+            if (range.next == range.end) _ = rs.lit_plan.orderedRemove(0);
+            rs.lit_out_bytes += piece;
+            inc.outstanding += piece;
+            p.fetch_outstanding += piece;
+            self.noteFetchRequest(p, inc);
+            self.pushTo(p, .{ .fetch_req = .{ .ver = inc.ver, .offset = off, .len = piece, .path = path } });
+            return if (p.state == .ready) piece else 0;
+        }
+        if (inc.size != std.math.maxInt(u64) and inc.req_hi >= inc.size) return 0;
+        const remain = if (inc.size == std.math.maxInt(u64)) std.math.maxInt(u64) else inc.size - inc.req_hi;
+        const piece_u64 = @min(@min(@as(u64, installer.chunk_size), remain), cap);
+        if (piece_u64 == 0) return 0;
+        const piece: u32 = @intCast(piece_u64);
+        const off = inc.req_hi;
+        inc.req_hi += piece;
+        inc.outstanding += piece;
+        p.fetch_outstanding += piece;
+        self.noteFetchRequest(p, inc);
+        self.pushTo(p, .{ .fetch_req = .{ .ver = inc.ver, .offset = off, .len = piece, .path = path } });
+        return if (p.state == .ready) piece else 0;
+    }
+
+    /// Requeue a failed fetch with source fallback first, then a growing
+    /// capped delay.  Caller has already released any active slot and
+    /// cleared the completing flag.
+    fn requeueFailedFetch(self: *Daemon, path: []const u8, source_id: u64, why: []const u8) void {
+        const inc = self.incoming.getPtr(path) orelse return;
+        if (inc.completing or inc.active) return;
+        self.detachFetch(path, inc);
+        if (source_id != 0) inc.markTried(source_id);
+        inc.restarted = true;
+        inc.outstanding = 0;
+        inc.deadline_ms = 0;
+        inc.req_hi = 0;
+        if (inc.rdc) |*rs| rs.deinit(self.alloc);
+        inc.rdc = null;
+        inc.retries +|= 1;
+        log(.warn, "fetch {s} failed ({s}); requeueing (attempt {d})", .{ path, why, inc.retries });
+        const key = self.storedKey(path);
+        self.dispatchFetch(path, key);
+        self.activateAll();
+    }
+
+    /// Fail one fetch: release its active slot, try another source, then
+    /// requeue/retry that file on a growing capped delay.  Never triggers
+    /// a full mesh RESYNC.
+    fn failFetch(self: *Daemon, path: []const u8, source_id: u64, why: []const u8) void {
+        const inc = self.incoming.getPtr(path) orelse return;
+        if (inc.completing) return;
+        if (inc.active) {
+            if (self.cancelActiveFetch(path, inc)) |q| {
+                if (q.state == .ready) self.pumpPeer(q);
+            }
+        } else if (self.inst.fetchInProgress(path)) {
+            self.inst.abortFetch(path);
+        }
+        self.requeueFailedFetch(path, source_id, why);
+    }
+
+    /// Retry a completing fetch whose worker install failed.
+    fn retryCompletingFetch(self: *Daemon, path: []const u8, ver: Version, source_id: u64, why: []const u8) void {
+        const inc = self.incoming.getPtr(path) orelse return;
+        if (!inc.ver.eql(ver) or !inc.completing) return;
+        inc.completing = false;
+        inc.active = false;
+        inc.outstanding = 0;
+        if (self.inst.fetchInProgress(path)) self.inst.abortFetch(path);
+        self.requeueFailedFetch(path, source_id, why);
     }
 
     const nack_stale: u16 = 1;
@@ -2261,7 +2922,11 @@ pub const Daemon = struct {
         if (m.offset == 0) self.announceRecord(p, m.path, rec);
 
         // Serve exactly one requested chunk (receiver-driven pacing).
-        const abs = self.inst.absPath(m.path) catch return;
+        const abs = self.inst.absPath(m.path) catch |err| {
+            log(.warn, "fetch_req {s}: absPath failed: {s}", .{ m.path, @errorName(err) });
+            self.sendNack(p, m.path, m.ver, nack_missing);
+            return;
+        };
         defer self.alloc.free(abs);
         const fd = posix.open(abs, .{ .ACCMODE = .RDONLY }, 0) catch {
             self.sendNack(p, m.path, m.ver, nack_missing);
@@ -2274,7 +2939,11 @@ pub const Daemon = struct {
         const want: usize = @intCast(@min(@as(u64, m.len), @min(rec.size - m.offset, buf.len)));
         var data: []const u8 = &.{};
         if (want > 0) {
-            const n = posix.pread(fd, buf[0..want], @intCast(m.offset)) catch return;
+            const n = posix.pread(fd, buf[0..want], @intCast(m.offset)) catch |err| {
+                log(.warn, "fetch_req {s}: pread failed: {s}", .{ m.path, @errorName(err) });
+                self.sendNack(p, m.path, m.ver, nack_missing);
+                return;
+            };
             data = buf[0..n];
         }
         log(.info, "fetch_req {s} v=({x},{d}) off={d} from {s}: serving {d} bytes", .{
@@ -2298,57 +2967,48 @@ pub const Daemon = struct {
 
     fn onFetchData(self: *Daemon, p: *Peer, m: protocol.FetchData) void {
         if (p.state != .ready) return;
-        // D36 window tail: requests issued past a late-arriving announce
-        // size (the unpaired-MOVE_TO path starts size-unknown) outlive
-        // the completing chunk — their trailing empty DATA lands after
-        // the fetch has been removed.  Not an error.
-        if (!self.inst.fetchInProgress(m.path) and self.incoming.get(m.path) == null) return;
-        // D37 literal arrivals route to the chunk-plan bookkeeping.
         if (self.incoming.get(m.path)) |inc| {
+            if (!inc.ver.eql(m.ver)) return; // stale attempt
+            if (inc.completing or !inc.active) return;
+            if (inc.source() != p.node_id) return; // previous source
             if (inc.rdc != null) {
                 self.onFetchDataRdc(p, m);
                 return;
             }
+        } else if (!self.inst.fetchInProgress(m.path)) {
+            // D36 window tail after fetch removal: trailing empty DATA.
+            return;
         }
         self.inst.writeChunk(m.path, m.ver, m.offset, m.data) catch |err| {
             log(.warn, "writeChunk {s}: {s}", .{ m.path, @errorName(err) });
-            self.inst.abortFetch(m.path);
-            if (self.incoming.fetchRemove(m.path)) |kv| self.freeIncoming(kv);
+            self.failFetch(m.path, p.node_id, "writeChunk failed");
             return;
         };
+        const inc = self.incoming.getPtr(m.path) orelse return;
+        self.noteFetchDelivered(p, inc, m.data.len);
         if (!self.inst.fetchComplete(m.path)) {
-            // Progress: push the stall deadline out (the timeout is a
-            // STALL detector, not a transfer deadline).
-            if (self.incoming.getPtr(m.path)) |meta|
-                meta.deadline_ms = peer_mod.nowMs() + fetch_timeout_ms;
             if (m.data.len == 0) {
-                // Zero progress: the sender's copy shrank under us (stale
-                // size).  Abort; the sender's next ANNOUNCE re-drives.
-                log(.warn, "fetch {s}: short file at offset {d}, aborting", .{ m.path, m.offset });
-                self.inst.abortFetch(m.path);
-                if (self.incoming.fetchRemove(m.path)) |kv| self.freeIncoming(kv);
+                log(.warn, "fetch {s}: short file at offset {d}; retrying", .{ m.path, m.offset });
+                self.failFetch(m.path, p.node_id, "short file");
                 return;
             }
-            self.fillFetchWindow(p, m.path);
+            self.noteFetchProgress(p, inc);
+            self.pumpPeer(p);
             return;
         }
 
-        const meta = self.incoming.get(m.path) orelse {
-            self.inst.abortFetch(m.path);
-            return;
-        };
+        const meta = inc.*;
+        const source_id = p.node_id;
         var job = self.inst.beginComplete(m.path) catch |err| {
             log(.warn, "install {s} failed: {s}", .{ m.path, @errorName(err) });
-            if (self.incoming.fetchRemove(m.path)) |kv| self.freeIncoming(kv);
-            // protocol.md: a hash mismatch REQUEUES (bounded — the file
-            // may be actively changing on the sender; each retry re-reads).
-            if (err == error.HashMismatch and meta.retries < 3) {
-                log(.info, "requeue fetch {s} (retry {d})", .{ m.path, meta.retries + 1 });
-                self.startFetch(p, m.path, meta.ver, meta.size, meta.sha256, meta.mode, meta.mtime_sec, meta.mtime_nsec);
-                if (self.incoming.getPtr(m.path)) |e| e.retries = meta.retries + 1;
-            }
+            self.failFetch(m.path, source_id, if (err == error.HashMismatch) "hash mismatch" else @errorName(err));
             return;
         };
+        const source_q = self.releaseActiveSlot(m.path, inc, false);
+        self.activateAll();
+        if (source_q) |q| {
+            if (q.state == .ready) self.pumpPeer(q);
+        }
         // Never land a losing install (T5 cascade, rig-proven 2026-08-26):
         // a local upsert that beat this fetch while it was transferring
         // would have the worker quarantine the WINNER's content and the
@@ -2374,7 +3034,7 @@ pub const Daemon = struct {
         // Resolve the install's own nameless self events from the first
         // moment they can arrive (they may beat the completion result).
         self.cs.learnId(self.tree_fsid, job.fileid, job.gen, m.path) catch {};
-        job.ack_peer = p.node_id;
+        job.ack_peer = source_id;
         if (self.incoming.getPtr(m.path)) |e| e.completing = true;
         _ = self.comp.submit(.{ .complete = job });
         log(.info, "install queued {s} v=({x},{d}) size={d}", .{ m.path, m.ver.origin, m.ver.seq, meta.size });
@@ -2386,38 +3046,42 @@ pub const Daemon = struct {
     fn onFetchDataRdc(self: *Daemon, p: *Peer, m: protocol.FetchData) void {
         const inc = self.incoming.getPtr(m.path) orelse return;
         if (!inc.ver.eql(m.ver)) return;
+        if (!inc.active or inc.completing) return;
+        if (inc.source() != p.node_id) return;
         const rs = &(inc.rdc orelse return);
         if (rs.lit_out.items.len == 0) {
-            log(.warn, "rdc fetch {s}: unsolicited literal at off={d}; aborting", .{ m.path, m.offset });
-            self.abortIncoming(m.path);
+            log(.warn, "rdc fetch {s}: unsolicited literal at off={d}; retrying", .{ m.path, m.offset });
+            self.failFetch(m.path, p.node_id, "rdc unsolicited literal");
             return;
         }
         const head = rs.lit_out.items[0];
         if (m.offset != head.off or m.data.len > head.len) {
-            log(.warn, "rdc fetch {s}: literal desync (got off={d} len={d}, want off={d} len<={d}); aborting", .{
+            log(.warn, "rdc fetch {s}: literal desync (got off={d} len={d}, want off={d} len<={d}); retrying", .{
                 m.path, m.offset, m.data.len, head.off, head.len,
             });
-            self.abortIncoming(m.path);
+            self.failFetch(m.path, p.node_id, "rdc literal desync");
             return;
         }
         if (m.data.len == 0) {
-            log(.warn, "rdc fetch {s}: empty literal (shrank at sender?); aborting", .{m.path});
-            self.abortIncoming(m.path);
+            log(.warn, "rdc fetch {s}: empty literal (shrank at sender?); retrying", .{m.path});
+            self.failFetch(m.path, p.node_id, "rdc empty literal");
             return;
         }
         self.inst.writeChunkRdc(m.path, m.ver, m.offset, m.data) catch |err| {
             log(.warn, "rdc writeChunk {s}: {s}", .{ m.path, @errorName(err) });
-            self.abortIncoming(m.path);
+            self.failFetch(m.path, p.node_id, "rdc writeChunk failed");
             return;
         };
+        self.noteFetchDelivered(p, inc, m.data.len);
         self.rdc_lit_bytes += m.data.len;
-        rs.lit_out_bytes -= m.data.len;
+        rs.lit_out_bytes -|= m.data.len;
         if (m.data.len == head.len)
             _ = rs.lit_out.orderedRemove(0)
         else
             rs.lit_out.items[0] = .{ .off = head.off + m.data.len, .len = head.len - @as(u32, @intCast(m.data.len)) };
-        inc.deadline_ms = peer_mod.nowMs() + fetch_timeout_ms;
+        self.noteFetchProgress(p, inc);
         self.driveRdc(p, m.path);
+        if (p.state == .ready) self.pumpPeer(p);
     }
 
     // ---- D37: RDC chunk-manifest fetch path ----
@@ -2494,7 +3158,8 @@ pub const Daemon = struct {
         if (rec.id.fileid != 0) {
             if (self.manifest_cache.get(key)) |cached| {
                 if (cached.size == rec.size and std.mem.eql(u8, &cached.sha256, &rec.sha256)) {
-                    self.streamManifest(p, m.path, rec, cached.raw);
+                    if (!self.streamManifest(p, m.path, rec, cached.raw))
+                        self.sendNack(p, m.path, m.ver, nack_no_rdc);
                     return;
                 }
                 self.evictManifest(key);
@@ -2503,36 +3168,60 @@ pub const Daemon = struct {
 
         // One chunk pass per content version in flight; later requesters
         // wait by node_id (a disconnect simply never gets its stream).
-        if (self.manifest_inflight.getPtr(m.path)) |waiters| {
+        if (self.manifest_inflight.getPtr(m.path)) |pending| {
             // A repeated request must not queue a second stream.
-            if (std.mem.indexOfScalar(u64, waiters.items, p.node_id) == null)
-                waiters.append(self.alloc, p.node_id) catch {}; // the fetch times out and retries
+            var have = false;
+            for (pending.waiters.items) |*w| {
+                if (w.node_id == p.node_id) {
+                    w.last_ms = peer_mod.nowMs();
+                    have = true;
+                    break;
+                }
+            }
+            if (!have) {
+                pending.waiters.append(self.alloc, .{ .node_id = p.node_id, .last_ms = peer_mod.nowMs() }) catch {
+                    self.sendNack(p, m.path, m.ver, nack_no_rdc);
+                };
+            }
             return;
         }
-        self.addInflight(m.path, p.node_id) catch return;
+        self.addInflight(m.path, m.ver, rec.size, p.node_id) catch {
+            self.sendNack(p, m.path, m.ver, nack_no_rdc);
+            return;
+        };
 
-        const abs = self.inst.absPath(m.path) catch {
+        const abs = self.inst.absPath(m.path) catch |err| {
+            log(.warn, "chunk_req {s}: absPath failed: {s}", .{ m.path, @errorName(err) });
+            self.sendNack(p, m.path, m.ver, nack_no_rdc);
             self.freeInflight(m.path);
             return;
         };
         const job_path = self.alloc.dupe(u8, m.path) catch {
             self.alloc.free(abs);
+            self.sendNack(p, m.path, m.ver, nack_no_rdc);
             self.freeInflight(m.path);
             return;
         };
         log(.info, "chunk_req {s} v=({x},{d}): computing manifest (worker)", .{ m.path, m.ver.origin, m.ver.seq });
         if (!self.comp.submit(.{ .manifest = .{ .path = job_path, .abs = abs, .ver = m.ver } })) {
+            // submit failed: tell waiters to use a whole-file pull.
+            if (self.manifest_inflight.get(m.path)) |pending| {
+                for (pending.waiters.items) |w| {
+                    const q = self.readyPeer(w.node_id) orelse continue;
+                    self.sendNack(q, m.path, m.ver, nack_no_rdc);
+                }
+            }
             self.freeInflight(m.path);
         }
     }
 
-    fn addInflight(self: *Daemon, path: []const u8, waiter: u64) !void {
+    fn addInflight(self: *Daemon, path: []const u8, ver: Version, size: u64, waiter: u64) !void {
         const key = try self.alloc.dupe(u8, path);
         errdefer self.alloc.free(key);
-        var waiters: std.ArrayList(u64) = .empty;
-        errdefer waiters.deinit(self.alloc);
-        try waiters.append(self.alloc, waiter);
-        try self.manifest_inflight.put(key, waiters);
+        var pending = PendingManifest{ .ver = ver, .size = size };
+        errdefer pending.deinit(self.alloc);
+        try pending.waiters.append(self.alloc, .{ .node_id = waiter, .last_ms = peer_mod.nowMs() });
+        try self.manifest_inflight.put(key, pending);
     }
 
     fn freeInflight(self: *Daemon, path: []const u8) void {
@@ -2558,21 +3247,39 @@ pub const Daemon = struct {
             v.deinit(self.alloc);
             self.alloc.free(kv.key);
         }
-        const waiters = kv.value.items;
+        const waiters = kv.value.waiters.items;
 
         if (res.err) |err| {
             log(.warn, "manifest {s}: chunk pass failed: {s}", .{ path, @errorName(err) });
-            return; // waiters' fetches stall; recovery re-drives
+            // Tell waiters to downgrade to a whole-file pull instead of
+            // leaving them to time out.
+            for (waiters) |w| {
+                const q = self.readyPeer(w.node_id) orelse continue;
+                self.sendNack(q, path, res.job.ver, nack_no_rdc);
+            }
+            return;
         }
-        if (!self.csGate()) return;
-        const rec = self.cs.lookup(path) orelse return;
+        if (!self.csGate()) {
+            for (waiters) |w| {
+                const q = self.readyPeer(w.node_id) orelse continue;
+                self.sendNack(q, path, res.job.ver, nack_no_rdc);
+            }
+            return;
+        }
+        const rec = self.cs.lookup(path) orelse {
+            for (waiters) |w| {
+                const q = self.readyPeer(w.node_id) orelse continue;
+                self.sendNack(q, path, res.job.ver, nack_stale);
+            }
+            return;
+        };
         const fresh = res.fileid != 0 and rec.state == .live and !rec.is_dir and
             rec.ver.eql(res.job.ver) and
             rec.size == res.size and std.mem.eql(u8, &rec.sha256, &res.sha256);
         if (!fresh) {
             log(.info, "manifest {s}: record moved during chunking; waiters get stale-nack", .{path});
-            for (waiters) |id| {
-                const q = self.readyPeer(id) orelse continue;
+            for (waiters) |w| {
+                const q = self.readyPeer(w.node_id) orelse continue;
                 self.sendNack(q, path, res.job.ver, nack_stale);
                 if (rec.state == .live and !rec.is_dir)
                     self.announceRecord(q, path, rec);
@@ -2583,24 +3290,41 @@ pub const Daemon = struct {
         // Cache by vnode identity for fan-out and reconnects.
         var raw: std.ArrayList(u8) = .empty;
         defer raw.deinit(self.alloc);
+        var raw_ok = true;
         for (res.chunks) |ch| {
             var hdr: [4]u8 = undefined;
             std.mem.writeInt(u32, &hdr, ch.len, .big);
-            raw.appendSlice(self.alloc, &hdr) catch return;
-            raw.appendSlice(self.alloc, &ch.hash) catch return;
+            raw.appendSlice(self.alloc, &hdr) catch {
+                raw_ok = false;
+                break;
+            };
+            raw.appendSlice(self.alloc, &ch.hash) catch {
+                raw_ok = false;
+                break;
+            };
+        }
+        if (!raw_ok or raw.items.len == 0) {
+            log(.err, "manifest {s}: cannot build cache payload", .{path});
+            for (waiters) |w| {
+                const q = self.readyPeer(w.node_id) orelse continue;
+                self.sendNack(q, path, res.job.ver, nack_no_rdc);
+            }
+            return;
         }
         const key = ManifestKey{ .fileid = res.fileid, .gen = res.gen };
         self.cacheManifest(key, .{ .size = res.size, .sha256 = res.sha256, .raw = raw.items }) catch {
             // Cache is advisory: serve the fresh cut even without it.
-            for (waiters) |id| {
-                const q = self.readyPeer(id) orelse continue;
-                self.streamManifestRaw(q, path, rec, res.chunks);
+            for (waiters) |w| {
+                const q = self.readyPeer(w.node_id) orelse continue;
+                if (!self.streamManifestRaw(q, path, rec, res.chunks))
+                    self.sendNack(q, path, res.job.ver, nack_no_rdc);
             }
             return;
         };
-        for (waiters) |id| {
-            const q = self.readyPeer(id) orelse continue;
-            self.streamManifest(q, path, rec, self.manifest_cache.get(key).?.raw);
+        for (waiters) |w| {
+            const q = self.readyPeer(w.node_id) orelse continue;
+            if (!self.streamManifest(q, path, rec, self.manifest_cache.get(key).?.raw))
+                self.sendNack(q, path, res.job.ver, nack_no_rdc);
         }
     }
 
@@ -2628,8 +3352,8 @@ pub const Daemon = struct {
     }
 
     /// Stream a cached (packed) manifest at a waiting peer.
-    fn streamManifest(self: *Daemon, p: *Peer, path: []const u8, rec: *const contentset.Record, raw: []const u8) void {
-        if (raw.len == 0) return;
+    fn streamManifest(self: *Daemon, p: *Peer, path: []const u8, rec: *const contentset.Record, raw: []const u8) bool {
+        if (raw.len == 0) return false;
         var cursor: u64 = 0;
         var off: usize = 0;
         // Frame payload cap rounded down to a whole entry count.
@@ -2644,17 +3368,19 @@ pub const Daemon = struct {
                 .start_off = cursor,
                 .entries_raw = slice,
             } });
+            if (p.state != .ready) return false;
             var eit = protocol.manifestEntries(slice);
             while (eit.next()) |e| cursor += e.len;
             off += n;
         }
         self.rdc_manifests_served += 1;
+        return true;
     }
 
     /// Streaming variant straight from a fresh worker cut (cache miss on
     /// capacity): pack and send without retaining.
-    fn streamManifestRaw(self: *Daemon, p: *Peer, path: []const u8, rec: *const contentset.Record, chunks: []rdc.ChunkEnt) void {
-        if (chunks.len == 0) return;
+    fn streamManifestRaw(self: *Daemon, p: *Peer, path: []const u8, rec: *const contentset.Record, chunks: []rdc.ChunkEnt) bool {
+        if (chunks.len == 0) return false;
         const entries_per_frame = manifest_frame_bytes / protocol.manifest_entry_len;
         var idx: usize = 0;
         var cursor: u64 = 0;
@@ -2665,8 +3391,8 @@ pub const Daemon = struct {
             for (chunks[idx .. idx + n]) |ch| {
                 var hdr: [4]u8 = undefined;
                 std.mem.writeInt(u32, &hdr, ch.len, .big);
-                raw.appendSlice(self.alloc, &hdr) catch return;
-                raw.appendSlice(self.alloc, &ch.hash) catch return;
+                raw.appendSlice(self.alloc, &hdr) catch return false;
+                raw.appendSlice(self.alloc, &ch.hash) catch return false;
             }
             self.pushTo(p, .{ .manifest = .{
                 .ver = rec.ver,
@@ -2675,25 +3401,61 @@ pub const Daemon = struct {
                 .start_off = cursor,
                 .entries_raw = raw.items,
             } });
+            if (p.state != .ready) return false;
             for (chunks[idx .. idx + n]) |ch| cursor += ch.len;
             idx += n;
         }
         self.rdc_manifests_served += 1;
+        return true;
+    }
+
+    /// Validate a MANIFEST frame's entries even when the frame is an ignored
+    /// duplicate or a late frame from a restarted fetch.
+    fn manifestEntriesFit(start_off: u64, raw: []const u8, total: u64) bool {
+        if (start_off > total) return false;
+        var sum: u64 = 0;
+        var eit = protocol.manifestEntries(raw);
+        while (eit.next()) |e| {
+            if (e.len == 0 or e.len > rdc.max_chunk) return false;
+            sum +|= e.len;
+            if (sum > total - start_off) return false;
+        }
+        return true;
     }
 
     /// Receiver side: one frame of the manifest stream for an in-flight
-    /// RDC fetch.
+    /// RDC fetch.  Frames below the cursor are duplicates and frames above
+    /// it are late frames from the previous stream only when the fetch
+    /// restarted; everything malformed still drops the connection.
     fn onManifest(self: *Daemon, p: *Peer, m: protocol.Manifest) void {
         if (p.state != .ready) return;
         const inc = self.incoming.getPtr(m.path) orelse return;
         if (!inc.ver.eql(m.ver)) return; // superseded
+        if (!inc.active or inc.completing) return;
         const rs = &(inc.rdc orelse return); // plain fetch: unexpected
         if (m.total_size != inc.size) {
-            log(.warn, "manifest {s}: total_size {d} != announced {d}; aborting", .{ m.path, m.total_size, inc.size });
-            self.abortIncoming(m.path);
+            log(.warn, "manifest {s}: total_size {d} != announced {d}; dropping connection", .{ m.path, m.total_size, inc.size });
+            self.dropPeer(p, peer_mod.nowMs(), "manifest stream desync");
             return;
         }
-        if (m.start_off != rs.manifest_cursor) {
+        if (!manifestEntriesFit(m.start_off, m.entries_raw, inc.size)) {
+            log(.warn, "manifest {s}: malformed entries (start_off={d}, total={d}); dropping connection", .{ m.path, m.start_off, inc.size });
+            self.dropPeer(p, peer_mod.nowMs(), "manifest stream desync");
+            return;
+        }
+        if (inc.source() != p.node_id) return; // previous source stream
+        if (m.start_off < rs.manifest_cursor) {
+            // Duplicate frame for an already-applied range.
+            self.noteFetchProgress(p, inc);
+            return;
+        }
+        if (m.start_off > rs.manifest_cursor) {
+            if (rs.restarted) {
+                // Late frame from the previous stream; the new stream
+                // starts at offset 0 and follows.
+                self.noteFetchProgress(p, inc);
+                return;
+            }
             self.dropPeer(p, peer_mod.nowMs(), "manifest stream desync");
             return;
         }
@@ -2706,9 +3468,11 @@ pub const Daemon = struct {
             }) catch return;
             rs.manifest_cursor += e.len;
         }
-        inc.deadline_ms = peer_mod.nowMs() + fetch_timeout_ms;
-        if (rs.manifest_cursor == inc.size) rs.manifest_done = true;
+        self.noteFetchProgress(p, inc);
+        // An empty keepalive frame never finishes a nonempty file.
+        if (inc.size > 0 and rs.manifest_cursor == inc.size) rs.manifest_done = true;
         self.driveRdc(p, m.path);
+        if (p.state == .ready) self.pumpPeer(p);
     }
 
     /// Classify newly arrived segs (local-seed copy vs literal), launch
@@ -2759,20 +3523,7 @@ pub const Daemon = struct {
         }
         if (job_n > 0) self.submitCopyJob(path, inc.ver, rs.plan_id, job_ents[0..job_n]);
 
-        // Slice literal ranges into the window.
-        while (rs.lit_plan.items.len > 0 and rs.lit_out_bytes < self.fetch_window) {
-            const range = &rs.lit_plan.items[0];
-            const piece: u32 = @intCast(@min(@as(u64, installer.chunk_size), range.end - range.next));
-            if (p.state != .ready) return; // next event re-drives
-            self.pushTo(p, .{ .fetch_req = .{ .ver = inc.ver, .offset = range.next, .len = piece, .path = path } });
-            rs.lit_out.append(self.alloc, .{ .off = range.next, .len = piece }) catch return;
-            rs.lit_out_bytes += piece;
-            range.next += piece;
-            if (range.next == range.end) {
-                _ = rs.lit_plan.orderedRemove(0);
-            }
-        }
-
+        // Literal chunk requests are issued by the per-peer pump.
         self.maybeCompleteRdc(p, path);
     }
 
@@ -2835,18 +3586,19 @@ pub const Daemon = struct {
             self.inst.abortFetch(path);
             return;
         };
+        if (!meta.active) return;
+        const source_id = p.node_id;
         var job = self.inst.beginComplete(path) catch |err| {
             log(.warn, "install {s} failed: {s}", .{ path, @errorName(err) });
-            if (self.incoming.fetchRemove(path)) |kv| self.freeIncoming(kv);
-            // protocol.md: a hash mismatch REQUEUES (bounded — the file
-            // may be actively changing on the sender; each retry re-reads).
-            if (err == error.HashMismatch and meta.retries < 3) {
-                log(.info, "requeue fetch {s} (retry {d})", .{ path, meta.retries + 1 });
-                self.startFetch(p, path, meta.ver, meta.size, meta.sha256, meta.mode, meta.mtime_sec, meta.mtime_nsec);
-                if (self.incoming.getPtr(path)) |e| e.retries = meta.retries + 1;
-            }
+            self.failFetch(path, source_id, if (err == error.HashMismatch) "hash mismatch" else @errorName(err));
             return;
         };
+        if (self.incoming.getPtr(path)) |incp| {
+            if (self.releaseActiveSlot(path, incp, false)) |q| {
+                self.activateAll();
+                if (q.state == .ready) self.pumpPeer(q);
+            }
+        }
         // Never land a losing install (T5 cascade, rig-proven 2026-08-26):
         // a local upsert that beat this fetch while it was transferring
         // would have the worker quarantine the WINNER's content and the
@@ -2872,17 +3624,41 @@ pub const Daemon = struct {
         // Resolve the install's own nameless self events from the first
         // moment they can arrive (they may beat the completion result).
         self.cs.learnId(self.tree_fsid, job.fileid, job.gen, path) catch {};
-        job.ack_peer = p.node_id;
+        job.ack_peer = source_id;
         if (self.incoming.getPtr(path)) |e| e.completing = true;
         _ = self.comp.submit(.{ .complete = job });
         log(.info, "install queued {s} v=({x},{d}) size={d}", .{ path, meta.ver.origin, meta.ver.seq, meta.size });
     }
 
-    /// Abort an in-flight fetch and drop its incoming entry (RDC version-
-    /// agnostic teardown).
+    /// Abort an in-flight fetch and drop its incoming entry (superseded or
+    /// deleted).  Fetch failures use failFetch instead so the file retries.
     fn abortIncoming(self: *Daemon, path: []const u8) void {
+        var old_peer: ?*Peer = null;
+        if (self.incoming.getPtr(path)) |inc| {
+            if (inc.active) {
+                old_peer = self.cancelActiveFetch(path, inc);
+            } else if (inc.rdc) |*rs| {
+                rs.deinit(self.alloc);
+                inc.rdc = null;
+            }
+        }
         self.inst.abortFetch(path);
         if (self.incoming.fetchRemove(path)) |kv| self.freeIncoming(kv);
+        if (old_peer) |q| {
+            self.activateAll();
+            if (q.state == .ready) self.pumpPeer(q);
+        }
+    }
+
+    /// Cancel a queued or active fetch superseded by an applied record.
+    fn supersedeFetch(self: *Daemon, path: []const u8, ver: Version) void {
+        if (self.incoming.get(path)) |inc| {
+            if (inc.completing) return;
+            switch (contentset.relate(ver, inc.ver)) {
+                .same, .newer, .conflict_incoming_wins => self.abortIncoming(path),
+                .older, .conflict_stored_wins => {},
+            }
+        }
     }
 
     /// Worker -> core: chunk-copy batch finished.  Verified chunks book
@@ -2895,6 +3671,7 @@ pub const Daemon = struct {
         defer freeCopyJob(self.alloc, &res.job);
         const inc = self.incoming.getPtr(res.job.path) orelse return;
         if (!inc.ver.eql(res.job.ver)) return;
+        if (!inc.active) return;
         const rs = &(inc.rdc orelse return);
         if (res.job.plan_id != rs.plan_id) return; // pre-restart batch: stale
         for (res.job.ents[0..res.job.n_ents], 0..) |e, ei| {
@@ -2911,19 +3688,25 @@ pub const Daemon = struct {
                 seg.state = .done;
             }
         }
-        inc.deadline_ms = peer_mod.nowMs() + fetch_timeout_ms;
+        if (self.readyPeer(inc.source())) |q| {
+            self.noteFetchProgress(q, inc);
+        } else {
+            inc.deadline_ms = peer_mod.nowMs() + fetch_timeout_ms;
+        }
         self.driveRdcFor(res.job.path);
     }
 
-    /// Re-enter driveRdc when no delivering peer is in hand (worker
-    /// results): any ready peer can serve the outstanding literals.
+    /// Continue an RDC fetch after worker copy results: classify and pump
+    /// its current source peer.
     fn driveRdcFor(self: *Daemon, path: []const u8) void {
-        for (self.peers.items) |q| {
-            if (q.state == .ready) {
-                self.driveRdc(q, path);
-                return;
-            }
-        }
+        const inc = self.incoming.getPtr(path) orelse return;
+        const source_id = inc.source();
+        const q = self.readyPeer(source_id) orelse {
+            self.failFetch(path, source_id, "source gone");
+            return;
+        };
+        self.driveRdc(q, path);
+        if (q.state == .ready) self.pumpPeer(q);
     }
 
     const nack_no_rdc: u16 = 3;
@@ -2944,7 +3727,7 @@ pub const Daemon = struct {
             log(.warn, "install {s} failed: {s}", .{ path, @errorName(err) });
             self.cs.dropId(self.tree_fsid, res.job.fileid);
             self.jr.clearEcho(path);
-            self.dropIncoming(path, res.job.ver);
+            self.retryCompletingFetch(path, res.job.ver, res.job.ack_peer, @errorName(err));
             return;
         }
 
@@ -3025,6 +3808,8 @@ pub const Daemon = struct {
     /// Free a removed incoming entry: the key + any RDC chunk plan.
     fn freeIncoming(self: *Daemon, kv0: std.StringHashMap(Incoming).KV) void {
         var v = kv0.value;
+        if (v.queue_node != none_u32) self.removeQueueNodeRaw(v.queue_node);
+        if (v.retry_index != none_u32) self.retryRemoveIndexRaw(v.retry_index, kv0.key);
         if (v.rdc) |*r| r.deinit(self.alloc);
         self.alloc.free(kv0.key);
     }
@@ -3098,6 +3883,7 @@ pub const Daemon = struct {
         if (self.cs.lookup(m.path)) |old| rec.id = old.id;
         self.cs.upsert(m.path, rec) catch {};
         self.releaseWmHolds(m.path, m.ver);
+        self.supersedeFetch(m.path, m.ver);
         // Tombstone the subtree records too (same version — the sender's
         // per-file tombstones relate as same/older and no-op).
         if (m.is_dir) self.tombstoneSubtree(m.path, m.ver);
@@ -3188,6 +3974,7 @@ pub const Daemon = struct {
             // Content fetch is receiver-side work (the rename originator
             // owns the bytes already — it only needs its records moved).
             const peer = p orelse continue;
+            if (self.retargetFetch(peer, d.p, newp, ver)) continue;
             if (self.incoming.get(d.p)) |inf2| {
                 if (!inf2.completing) {
                     self.inst.abortFetch(d.p);
@@ -3196,6 +3983,28 @@ pub const Daemon = struct {
             }
             self.releaseWmHolds(d.p, ver);
             self.startFetch(peer, newp, ver, d.rec.size, d.rec.sha256, d.rec.mode, d.rec.mtime_sec, d.rec.mtime_nsec);
+        }
+        // Pending fetches for children not in the content set yet follow
+        // the rename too (queued and active fetches retarget rather than
+        // being dropped).
+        if (p) |peer| {
+            var old_paths: std.ArrayList([]u8) = .empty;
+            defer {
+                for (old_paths.items) |op| self.alloc.free(op);
+                old_paths.deinit(self.alloc);
+            }
+            var iit = self.incoming.iterator();
+            while (iit.next()) |e| {
+                const rp = e.key_ptr.*;
+                if (rp.len <= from.len or !std.mem.startsWith(u8, rp, from) or rp[from.len] != '/') continue;
+                old_paths.append(self.alloc, self.alloc.dupe(u8, rp) catch return) catch return;
+            }
+            for (old_paths.items) |rp| {
+                const suffix = rp[from.len + 1 ..];
+                const newp = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ to, suffix }) catch continue;
+                defer self.alloc.free(newp);
+                _ = self.retargetFetch(peer, rp, newp, ver);
+            }
         }
     }
 
@@ -3212,7 +4021,8 @@ pub const Daemon = struct {
 
         const from_rec = self.cs.lookup(mv.path);
         if (from_rec == null) {
-            self.startFetchVer(p, m.path, m.ver);
+            if (!(p.state == .ready and self.retargetFetch(p, mv.path, m.path, m.ver)))
+                self.startFetchVer(p, m.path, m.ver);
             return;
         }
         // Apply the rename locally (echo-suppressed both halves).
@@ -3239,10 +4049,12 @@ pub const Daemon = struct {
             self.jr.noteEcho(m.path, .install, [_]u8{0} ** 32, 0) catch {};
         }
         posix.rename(abs_from, abs_to) catch {
-            // From-path missing locally: fetch the destination instead.
+            // From-path missing locally: retarget a pending fetch or fetch
+            // the destination instead.
             self.jr.clearEcho(mv.path);
             self.jr.clearEcho(m.path);
-            self.startFetchVer(p, m.path, m.ver);
+            if (!(p.state == .ready and self.retargetFetch(p, mv.path, m.path, m.ver)))
+                self.startFetchVer(p, m.path, m.ver);
             return;
         };
 
@@ -3265,6 +4077,7 @@ pub const Daemon = struct {
         tomb.ver = m.ver;
         self.cs.upsert(mv.path, tomb) catch {};
         self.releaseWmHolds(mv.path, m.ver);
+        if (!m.is_dir) _ = self.retargetFetch(p, mv.path, m.path, m.ver);
         // Descendant records move with the dir (in-flight child installs
         // retarget to the new path; missing content re-fetches there).
         if (m.is_dir) self.renameSubtreeRecords(p, mv.path, m.path, m.ver);
@@ -3313,6 +4126,7 @@ pub const Daemon = struct {
         } else |_| {}
         self.cs.upsert(path, rec) catch return;
         self.releaseWmHolds(path, ver);
+        self.supersedeFetch(path, ver);
     }
 
     // ---- resync ----
@@ -3328,6 +4142,104 @@ pub const Daemon = struct {
             return false;
         };
         return true;
+    }
+
+    /// Process retry-heap deadlines in bounded batches.
+    fn processRetries(self: *Daemon, now: i64) void {
+        var budget = max_retries_per_pass;
+        var popped = false;
+        while (budget > 0 and self.retry_heap.items.len > 0) {
+            if (self.retry_heap.items[0].at_ms > now) break;
+            const item = self.retryPopMin() orelse break;
+            budget -= 1;
+            popped = true;
+            if (self.incoming.getPtr(item.path)) |inc| {
+                if (!inc.active and !inc.completing and inc.queue_node == none_u32) {
+                    inc.tried_n = 0;
+                    inc.retry_at_ms = 0;
+                    self.dispatchFetch(item.path, item.path);
+                }
+            }
+        }
+        if (popped) self.activateAll();
+    }
+
+    /// Deadline-driven fetch failure checks: retry deadlines, peer silence
+    /// (any bytes), and the single-fetch queue-bound rule over active lists.
+    fn checkFetchDeadlines(self: *Daemon, now: i64) void {
+        self.processRetries(now);
+
+        // Peer silent: active fetches and no bytes of any kind arrived for
+        // fetch_timeout_ms.
+        var silent: std.ArrayList(*Peer) = .empty;
+        defer silent.deinit(self.alloc);
+        for (self.peers.items) |p| {
+            if (p.state == .ready and p.active_fetches.items.len > 0 and
+                now - p.last_rx_ms >= fetch_timeout_ms)
+                silent.append(self.alloc, p) catch break;
+        }
+        for (silent.items) |p| {
+            if (p.state != .ready) continue;
+            log(.warn, "peer {s} fetch silent (no bytes {d}ms); dropping and retrying active fetches", .{ p.name(), fetch_timeout_ms });
+            self.dropPeer(p, now, "fetch silent");
+        }
+
+        // Single fetch unanswered: both 30s without its own progress or
+        // heartbeat AND more bytes of any kind delivered since then than the
+        // sender's queue plus one maximum frame could hold ahead of it.
+        const Expired = struct { path: []u8, source: u64 };
+        var expired: std.ArrayList(Expired) = .empty;
+        defer {
+            for (expired.items) |ex| self.alloc.free(ex.path);
+            expired.deinit(self.alloc);
+        }
+        for (self.peers.items) |p| {
+            if (p.state != .ready) continue;
+            for (p.active_fetches.items) |path| {
+                const inc = self.incoming.getPtr(path) orelse continue;
+                if (!inc.active or inc.completing) continue;
+                if (now < inc.deadline_ms) continue;
+                // Only fetches with an answer actually queued at the peer
+                // can be starved by traffic ahead: outstanding data bytes,
+                // or a manifest request still waiting for its stream.
+                const has_pending_answer = inc.outstanding > 0 or
+                    (inc.rdc != null and !inc.rdc.?.manifest_done);
+                if (!has_pending_answer) continue;
+                const delivered = p.rx_bytes_total -| inc.progress_rx_bytes;
+                if (delivered > fetch_answer_queue_bound) {
+                    const owned = self.alloc.dupe(u8, path) catch break;
+                    expired.append(self.alloc, .{ .path = owned, .source = p.node_id }) catch {
+                        self.alloc.free(owned);
+                        break;
+                    };
+                }
+            }
+        }
+        for (expired.items) |ex| {
+            log(.warn, "fetch {s} stalled (no progress {d}ms); retrying", .{ ex.path, fetch_timeout_ms });
+            self.failFetch(ex.path, ex.source, "stalled");
+        }
+    }
+
+    /// Sender keepalive: empty MANIFEST frames while a cut is pending so
+    /// a slow worker does not look like a silent peer.  Existing format.
+    fn sendManifestHeartbeats(self: *Daemon, now: i64) void {
+        var it = self.manifest_inflight.iterator();
+        while (it.next()) |e| {
+            const pending = e.value_ptr;
+            for (pending.waiters.items) |*w| {
+                if (now - w.last_ms < manifest_heartbeat_ms) continue;
+                w.last_ms = now;
+                const q = self.readyPeer(w.node_id) orelse continue;
+                self.pushTo(q, .{ .manifest = .{
+                    .ver = pending.ver,
+                    .path = e.key_ptr.*,
+                    .total_size = pending.size,
+                    .start_off = 0,
+                    .entries_raw = &.{},
+                } });
+            }
+        }
     }
 
     /// Publish the safe journal watermark for a peer and echo it as our
@@ -3545,6 +4457,7 @@ pub const Daemon = struct {
                 if (self.cs.lookup(m.path)) |old| rec.id = old.id;
                 self.cs.upsert(m.path, rec) catch return;
                 self.releaseWmHolds(m.path, m.ver);
+                self.supersedeFetch(m.path, m.ver);
             },
             .adopt => {
                 self.upsertFromWire(m.path, m.ver, m.is_dir, m.mode, m.size, m.mtime_sec, m.mtime_nsec, m.sha256);
@@ -3560,7 +4473,10 @@ pub const Daemon = struct {
                 var have_fetch = false;
                 if (self.incoming.get(m.path)) |inc| {
                     switch (contentset.relate(m.ver, inc.ver)) {
-                        .same, .older, .conflict_stored_wins => have_fetch = true,
+                        .same, .older, .conflict_stored_wins => {
+                            have_fetch = true;
+                            self.noteFetchDemand(p, m.path);
+                        },
                         else => {},
                     }
                 }
@@ -3736,33 +4652,11 @@ pub const Daemon = struct {
             }
         }
 
-        // Fetch timeouts: abandoned transfers are re-driven by the next
-        // ANNOUNCE or resync round.
-        var expired_f: std.ArrayList([]const u8) = .empty;
-        defer expired_f.deinit(self.alloc);
-        var iit = self.incoming.iterator();
-        while (iit.next()) |e| {
-            // The completion worker owns completing entries: a 200MB fsync
-            // legitimately exceeds the stall window.
-            if (e.value_ptr.completing) continue;
-            if (e.value_ptr.deadline_ms <= now)
-                expired_f.append(self.alloc, e.key_ptr.*) catch break;
-        }
-        var restalled = false;
-        for (expired_f.items) |path| {
-            log(.warn, "fetch {s} stalled (no progress {d}ms); aborting", .{ path, fetch_timeout_ms });
-            self.inst.abortFetch(path);
-            if (self.incoming.fetchRemove(path)) |kv| self.freeIncoming(kv);
-            restalled = true;
-        }
-        // Re-drive after stalls must be a FULL pull: entries already past
-        // the watermark never resurface in a diff, but their content may
-        // still be missing locally (exactly what the stall was about).
-        if (restalled) {
-            for (self.peers.items) |p| {
-                if (p.state == .ready) self.sendResyncReq(p, true);
-            }
-        }
+        // Fetch progress deadlines, peer silence, retries and manifest
+        // keepalives.  No full RESYNC on a fetch failure.
+        if (self.activation_work) self.activateAll();
+        self.checkFetchDeadlines(now);
+        self.sendManifestHeartbeats(now);
 
         // Ring-seq checkpoint (USN analog resume point).
         if (now - self.last_checkpoint_ms >= checkpoint_interval_ms and self.csGate()) {
@@ -4124,9 +5018,17 @@ pub const Daemon = struct {
             if (e.value_ptr.state == .live) live += 1 else tombs += 1;
         }
         var completing: u64 = 0;
+        var active: u64 = 0;
+        var queued: u64 = 0;
         var iit = self.incoming.iterator();
         while (iit.next()) |e| {
-            if (e.value_ptr.completing) completing += 1;
+            if (e.value_ptr.completing) {
+                completing += 1;
+            } else if (e.value_ptr.active) {
+                active += 1;
+            } else {
+                queued += 1;
+            }
         }
         var peers_ready: u64 = 0;
         for (self.peers.items) |p| {
@@ -4141,7 +5043,12 @@ pub const Daemon = struct {
         self.ctlPrint(out, "brfs_records{{node=\"{s}\",state=\"tombstone\"}} {d}\n", .{ self.cfg.name, tombs });
         self.ctlPrint(out, "# TYPE brfs_incoming_fetches gauge\n", .{});
         self.ctlPrint(out, "brfs_incoming_fetches{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.incoming.count() });
+        self.ctlPrint(out, "# TYPE brfs_incoming_completing gauge\n", .{});
         self.ctlPrint(out, "brfs_incoming_completing{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, completing });
+        self.ctlPrint(out, "# TYPE brfs_fetch_queued gauge\n", .{});
+        self.ctlPrint(out, "brfs_fetch_queued{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, queued });
+        self.ctlPrint(out, "# TYPE brfs_fetch_active gauge\n", .{});
+        self.ctlPrint(out, "brfs_fetch_active{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, active });
         self.ctlPrint(out, "# TYPE brfs_journal_pending gauge\n", .{});
         self.ctlPrint(out, "brfs_journal_pending{{node=\"{s}\"}} {d}\n", .{ self.cfg.name, self.jr.pendingCount() });
         self.ctlPrint(out, "# TYPE brfs_completion_queue gauge\n", .{});
@@ -4532,7 +5439,8 @@ test "a removed peer is cut off, and a re-added one holds tombstones back" {
     defer b.destroy();
     const d = &a.d;
 
-    // A fetch from node-b has no other source, so it ends with node-b.
+    // A fetch from node-b has no other source; removing node-b leaves
+    // the file queued for retry instead of forgetting it.
     const from_b = for (d.peers.items) |p| {
         if (p.state == .ready) break p;
     } else unreachable;
@@ -4547,7 +5455,7 @@ test "a removed peer is cut off, and a re-added one holds tombstones back" {
     fresh.num_peers = 1;
     d.reloadPeers(&fresh);
     try testing.expectEqual(@as(usize, 0), a.ready());
-    try testing.expectEqual(@as(usize, 0), d.incoming.count());
+    try testing.expectEqual(@as(usize, 1), d.incoming.count());
     try testing.expectEqual(@as(?*members.Member, null), d.table.find("node-b"));
     try testing.expect(!Daemon.ackCovers(d, rec)); // node-c has not claimed
     d.table.find("node-c").?.tlsa_refresh_ms = std.math.maxInt(i64);
@@ -4833,7 +5741,7 @@ test "an older resync entry still holds that peer's watermark" {
     defer pki.deinit();
     const a = try TestNode.create(&pki, "node-a", &.{"node-b"});
     defer a.destroy();
-    const b = try TestNode.create(&pki, "node-b", &.{"node-a", "node-c"});
+    const b = try TestNode.create(&pki, "node-b", &.{ "node-a", "node-c" });
     defer b.destroy();
     const c = try TestNode.create(&pki, "node-c", &.{"node-b"});
     defer c.destroy();
@@ -4895,4 +5803,776 @@ test "an older resync entry still holds that peer's watermark" {
     b.d.upsertFromWire("x.bin", va, false, 0o644, 4096, 0, 0, sha);
     try testing.expectEqual(@as(u64, 10), b.d.cs.journalWm(p_a.node_id));
     try testing.expectEqual(@as(u64, 4), b.d.cs.journalWm(p_c.node_id));
+}
+
+fn readyPeerOf(node: *TestNode) *Peer {
+    for (node.d.peers.items) |p| {
+        if (p.state == .ready) return p;
+    }
+    unreachable;
+}
+
+test "small fetches run in parallel and the peer byte budget bounds requests" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x11} ** 32;
+
+    var name_buf: [32]u8 = undefined;
+    for (0..16) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "p-{d}", .{i});
+        b.d.startFetch(p, name, .{ .origin = p.node_id, .seq = @intCast(i + 1) }, 64 * 1024, sha, 0o644, 0, 0);
+    }
+    try testing.expectEqual(@as(usize, 16), p.active_fetches.items.len);
+    try testing.expect(p.fetch_outstanding <= b.d.peerFetchBudget());
+    try testing.expectEqual(@as(u64, 16 * 64 * 1024), p.fetch_outstanding);
+    var with_requests: usize = 0;
+    var it = b.d.incoming.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.active and e.value_ptr.req_hi == 64 * 1024) with_requests += 1;
+    }
+    try testing.expectEqual(@as(usize, 16), with_requests);
+}
+
+test "active cap queues overflow and failure starts the next queued fetch" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x22} ** 32;
+
+    var name_buf: [32]u8 = undefined;
+    for (0..max_active_fetches_per_peer) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "a-{d}", .{i});
+        b.d.startFetch(p, name, .{ .origin = p.node_id, .seq = @intCast(i + 1) }, 64, sha, 0o644, 0, 0);
+    }
+    b.d.startFetch(p, "overflow", .{ .origin = p.node_id, .seq = 500 }, 64, sha, 0o644, 0, 0);
+    try testing.expectEqual(max_active_fetches_per_peer, p.active_fetches.items.len);
+    try testing.expect(!b.d.incoming.getPtr("overflow").?.active);
+    try testing.expect(b.d.incoming.getPtr("overflow").?.queue_node != none_u32);
+
+    // A timer pass with no failure does not start the queued fetch.
+    b.d.checkFetchDeadlines(peer_mod.nowMs());
+    try testing.expect(!b.d.incoming.getPtr("overflow").?.active);
+
+    // Failure of an active fetch frees a slot and starts the queued one.
+    b.d.failFetch("a-0", p.node_id, "test");
+    try testing.expect(b.d.incoming.getPtr("overflow").?.active);
+    try testing.expectEqual(max_active_fetches_per_peer, p.active_fetches.items.len);
+}
+
+test "a large active fetch cannot starve a small one of the peer budget" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x33} ** 32;
+    const big_ver = contentset.Version{ .origin = p.node_id, .seq = 1 };
+    const small_ver = contentset.Version{ .origin = p.node_id, .seq = 2 };
+    b.d.startFetch(p, "big", big_ver, 16 * 1024 * 1024, sha, 0o644, 0, 0);
+    try testing.expectEqual(b.d.peerFetchBudget(), p.fetch_outstanding);
+    b.d.startFetch(p, "small", small_ver, 64, sha, 0o644, 0, 0);
+    try testing.expect(!b.d.incoming.getPtr("small").?.active or b.d.incoming.getPtr("small").?.req_hi == 0);
+
+    const chunk = try testing.allocator.alloc(u8, 1024 * 1024);
+    defer testing.allocator.free(chunk);
+    @memset(chunk, 0);
+    b.d.onFetchData(p, .{ .ver = big_ver, .offset = 0, .path = "big", .data = chunk });
+
+    const small = b.d.incoming.getPtr("small").?;
+    try testing.expect(small.req_hi > 0);
+    try testing.expect(p.fetch_outstanding <= b.d.peerFetchBudget());
+    try testing.expect(b.d.incoming.getPtr("big").?.req_hi < 16 * 1024 * 1024);
+}
+
+test "peer silence counts any received bytes, not only fetch bytes" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const peer_a = readyPeerOf(a);
+    const p = readyPeerOf(b);
+    b.d.rdc_enabled = false;
+    const sha = [_]u8{0x45} ** 32;
+    b.d.startFetch(p, "quiet", .{ .origin = p.node_id, .seq = 1 }, 1024 * 1024, sha, 0o644, 0, 0);
+    const now = peer_mod.nowMs();
+    p.last_rx_ms = now - fetch_timeout_ms - 1;
+    const before = p.rx_bytes_total;
+    a.d.pushTo(peer_a, .{ .wm_echo = .{ .journal_wm = 1 } });
+    var waited: usize = 0;
+    while (p.rx_bytes_total == before and waited < 100) : (waited += 1) settle(&.{b}, 10);
+    try testing.expect(p.rx_bytes_total > before);
+    b.d.checkFetchDeadlines(peer_mod.nowMs());
+    try testing.expect(p.state == .ready);
+}
+
+test "single fetch waits past the sender queue bound before failing" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x46} ** 32;
+    b.d.startFetch(p, "bound", .{ .origin = p.node_id, .seq = 1 }, 4 * 1024 * 1024, sha, 0o644, 0, 0);
+    const now = peer_mod.nowMs();
+    p.last_rx_ms = now;
+    b.d.incoming.getPtr("bound").?.deadline_ms = now - 1;
+    const bound: u64 = fetch_answer_queue_bound;
+    p.rx_bytes_total = b.d.incoming.getPtr("bound").?.progress_rx_bytes + bound;
+    b.d.checkFetchDeadlines(now);
+    try testing.expect(b.d.incoming.getPtr("bound").?.active);
+    p.rx_bytes_total = b.d.incoming.getPtr("bound").?.progress_rx_bytes + bound + 1;
+    b.d.checkFetchDeadlines(now);
+    try testing.expect(!b.d.incoming.getPtr("bound").?.active);
+    try testing.expect(b.d.incoming.getPtr("bound") != null);
+}
+
+test "active fetch waiting for peer budget does not hit the stall bound" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x49} ** 32;
+    b.d.startFetch(p, "big", .{ .origin = p.node_id, .seq = 1 }, 16 * 1024 * 1024, sha, 0o644, 0, 0);
+    try testing.expectEqual(b.d.peerFetchBudget(), p.fetch_outstanding);
+    b.d.startFetch(p, "waiting", .{ .origin = p.node_id, .seq = 2 }, 64, sha, 0o644, 0, 0);
+    const waiting = b.d.incoming.getPtr("waiting").?;
+    try testing.expect(waiting.active);
+    try testing.expectEqual(@as(u64, 0), waiting.outstanding);
+    const now = peer_mod.nowMs();
+    waiting.deadline_ms = now - 1;
+    p.last_rx_ms = now;
+    p.rx_bytes_total = waiting.progress_rx_bytes + fetch_answer_queue_bound + 1;
+    b.d.checkFetchDeadlines(now);
+    try testing.expect(b.d.incoming.getPtr("waiting").?.active);
+}
+
+test "source fallback waits for the announcing peer instead of an unknown peer" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a = try TestNode.create(&pki, "node-a", &.{"node-b"});
+    defer a.destroy();
+    const b = try TestNode.create(&pki, "node-b", &.{ "node-a", "node-c" });
+    defer b.destroy();
+    const c = try TestNode.create(&pki, "node-c", &.{"node-b"});
+    defer c.destroy();
+    try a.wire(b);
+    try b.wire(a);
+    try b.wire(c);
+    try c.wire(b);
+    settle(&.{ a, b, c }, 500);
+    b.d.rdc_enabled = false;
+
+    const ma = b.d.table.find("node-a").?;
+    const mc = b.d.table.find("node-c").?;
+    var pa: ?*Peer = null;
+    var pc: ?*Peer = null;
+    for (b.d.peers.items) |q| {
+        if (q.state != .ready) continue;
+        if (q.member == ma) pa = q;
+        if (q.member == mc) pc = q;
+    }
+    const peer_a = pa orelse return error.NoPeerA;
+    const peer_c = pc orelse return error.NoPeerC;
+    const sha = [_]u8{0x47} ** 32;
+    var name_buf: [32]u8 = undefined;
+    for (0..max_active_fetches_per_peer) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "fill-{d}", .{i});
+        b.d.startFetch(peer_a, name, .{ .origin = peer_a.node_id, .seq = @intCast(i + 1) }, 64, sha, 0o644, 0, 0);
+    }
+    try testing.expectEqual(max_active_fetches_per_peer, peer_a.active_fetches.items.len);
+    b.d.startFetch(peer_a, "unknown", .{ .origin = peer_a.node_id, .seq = 500 }, 64, sha, 0o644, 0, 0);
+    try testing.expect(!b.d.incoming.getPtr("unknown").?.active);
+    try testing.expect(b.d.incoming.getPtr("unknown").?.queue_node != none_u32);
+    try testing.expectEqual(@as(usize, 0), peer_c.active_fetches.items.len);
+
+    const known_ver = contentset.Version{ .origin = peer_a.node_id, .seq = 501 };
+    try peer_c.addWmHold("known", 0, known_ver);
+    b.d.startFetch(peer_a, "known", known_ver, 64, sha, 0o644, 0, 0);
+    try testing.expect(b.d.incoming.getPtr("known").?.active);
+    try testing.expect(b.d.incoming.getPtr("known").?.source() == peer_c.node_id);
+    try testing.expectEqual(@as(usize, 1), peer_c.active_fetches.items.len);
+}
+
+test "queue work per completed fetch does not scale with queued entries" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x48} ** 32;
+    var name_buf: [32]u8 = undefined;
+    for (0..max_active_fetches_per_peer - 1) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "fill-a-{d}", .{i});
+        b.d.startFetch(p, name, .{ .origin = p.node_id, .seq = @intCast(i + 1) }, 64, sha, 0o644, 0, 0);
+    }
+    b.d.startFetch(p, "blocked", .{ .origin = p.node_id, .seq = 1000 }, 64, sha, 0o644, 0, 0);
+    b.d.failFetch("blocked", p.node_id, "test");
+    try testing.expect(b.d.incoming.getPtr("blocked").?.retry_index != none_u32);
+    b.d.startFetch(p, "fill-z", .{ .origin = p.node_id, .seq = 1001 }, 64, sha, 0o644, 0, 0);
+    try testing.expectEqual(max_active_fetches_per_peer, p.active_fetches.items.len);
+    const tcheck = peer_mod.nowMs();
+
+    var added: usize = 0;
+    while (added < 1000) : (added += 1) {
+        const name = try std.fmt.bufPrint(&name_buf, "q-{d}", .{added});
+        b.d.startFetch(p, name, .{ .origin = p.node_id, .seq = @intCast(2000 + added) }, 64, sha, 0o644, 0, 0);
+    }
+
+    const Measure = struct {
+        fn complete(bn: *TestNode, now: i64, count: usize) i128 {
+            const peer = readyPeerOf(bn);
+            var buf: [contentset.max_path_len]u8 = undefined;
+            const t0 = std.time.nanoTimestamp();
+            var done: usize = 0;
+            for (0..count) |_| {
+                if (peer.active_fetches.items.len == 0) break;
+                const src = peer.active_fetches.items[0];
+                if (src.len > buf.len) break;
+                @memcpy(buf[0..src.len], src);
+                const len = src.len;
+                _ = bn.d.nextTimeout(now);
+                bn.d.checkFetchDeadlines(now);
+                bn.d.abortIncoming(buf[0..len]);
+                done += 1;
+            }
+            return @divTrunc(std.time.nanoTimestamp() - t0, @as(i128, @intCast(done)));
+        }
+    };
+    const small_ns = Measure.complete(b, tcheck, 1000);
+    try testing.expect(b.d.incoming.getPtr("blocked").?.retry_index != none_u32);
+
+    while (added < 201_000) : (added += 1) {
+        const name = try std.fmt.bufPrint(&name_buf, "q-{d}", .{added});
+        b.d.startFetch(p, name, .{ .origin = p.node_id, .seq = @intCast(2000 + added) }, 64, sha, 0o644, 0, 0);
+    }
+    try testing.expectEqual(@as(usize, 200_000), b.d.source_queues.get(p.node_id).?.count);
+    const big_ns = Measure.complete(b, tcheck, 1000);
+    try testing.expect(b.d.incoming.getPtr("blocked").?.retry_index != none_u32);
+    std.debug.print("queue work per completion: 1000={d}ns 200000={d}ns\n", .{ small_ns, big_ns });
+    try testing.expect(big_ns <= small_ns * 5 + 20_000);
+}
+
+test "slow peer waits longer than 30s without abort; silence and starvation fail bounded" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x44} ** 32;
+    b.d.startFetch(p, "s1", .{ .origin = p.node_id, .seq = 1 }, 1024 * 1024, sha, 0o644, 0, 0);
+    b.d.startFetch(p, "s2", .{ .origin = p.node_id, .seq = 2 }, 1024 * 1024, sha, 0o644, 0, 0);
+    try testing.expectEqual(@as(usize, 2), p.active_fetches.items.len);
+
+    const now = peer_mod.nowMs();
+    p.rx_bytes_total = b.d.incoming.getPtr("s1").?.progress_rx_bytes + 1024 * 1024;
+    p.last_rx_ms = now;
+    b.d.incoming.getPtr("s1").?.deadline_ms = now - 1;
+    b.d.incoming.getPtr("s2").?.deadline_ms = now - 1;
+    b.d.checkFetchDeadlines(now);
+    try testing.expect(b.d.incoming.getPtr("s1").?.active);
+    try testing.expect(b.d.incoming.getPtr("s2").?.active);
+
+    // Peer delivered more than the sender queue bound for s1; s2's own
+    // deadline is still fresh, so only s1 fails.
+    const s1 = b.d.incoming.getPtr("s1").?;
+    b.d.incoming.getPtr("s2").?.deadline_ms = now + 10_000;
+    p.rx_bytes_total = s1.progress_rx_bytes + fetch_answer_queue_bound + 1;
+    p.last_rx_ms = now;
+    b.d.checkFetchDeadlines(now);
+    try testing.expect(!b.d.incoming.getPtr("s1").?.active);
+    try testing.expect(b.d.incoming.getPtr("s1") != null);
+    try testing.expect(b.d.incoming.getPtr("s2").?.active);
+
+    // Peer silent: no bytes of any kind for 30s drops and retries s2.
+    p.last_rx_ms = now - fetch_timeout_ms - 1;
+    b.d.checkFetchDeadlines(now);
+    try testing.expect(p.state == .closed);
+    try testing.expect(b.d.incoming.get("s2") != null);
+    try testing.expect(!b.d.incoming.get("s2").?.active);
+}
+
+fn testManifestRaw(entries: []const u32) ![]u8 {
+    var raw: std.ArrayList(u8) = .empty;
+    errdefer raw.deinit(testing.allocator);
+    for (entries, 0..) |len, i| {
+        var hdr: [4]u8 = undefined;
+        std.mem.writeInt(u32, &hdr, len, .big);
+        try raw.appendSlice(testing.allocator, &hdr);
+        var h: [rdc.hash_len]u8 = undefined;
+        @memset(&h, @intCast((i * 17 + 1) & 0xff));
+        try raw.appendSlice(testing.allocator, &h);
+    }
+    return raw.toOwnedSlice(testing.allocator);
+}
+
+test "manifest duplicate, heartbeat and restarted late frames are tolerated" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const p = readyPeerOf(b);
+    b.d.rdc_enabled = true;
+    b.d.rdc_min = 64 * 1024;
+    const sha = [_]u8{0x55} ** 32;
+    const ver = contentset.Version{ .origin = p.node_id, .seq = 10 };
+    const size: u64 = 128 * 1024;
+    b.d.startFetch(p, "m.bin", ver, size, sha, 0o644, 0, 0);
+    try testing.expect(b.d.incoming.getPtr("m.bin").?.active);
+    try testing.expect(b.d.incoming.getPtr("m.bin").?.rdc != null);
+    try testing.expect(!b.d.incoming.getPtr("m.bin").?.restarted);
+
+    const raw1 = try testManifestRaw(&.{64 * 1024});
+    defer testing.allocator.free(raw1);
+    const m1 = protocol.Manifest{
+        .ver = ver,
+        .path = "m.bin",
+        .total_size = size,
+        .start_off = 0,
+        .entries_raw = raw1,
+    };
+    b.d.onManifest(p, m1);
+    {
+        const inc = b.d.incoming.getPtr("m.bin").?;
+        try testing.expectEqual(@as(u64, 64 * 1024), inc.rdc.?.manifest_cursor);
+        try testing.expectEqual(@as(usize, 1), inc.rdc.?.segs.items.len);
+        try testing.expect(!inc.rdc.?.manifest_done);
+        inc.deadline_ms = 0;
+    }
+
+    // Duplicate frame below the cursor is ignored, not appended.
+    b.d.onManifest(p, m1);
+    {
+        const inc = b.d.incoming.getPtr("m.bin").?;
+        try testing.expectEqual(@as(u64, 64 * 1024), inc.rdc.?.manifest_cursor);
+        try testing.expectEqual(@as(usize, 1), inc.rdc.?.segs.items.len);
+        try testing.expect(inc.deadline_ms > 0);
+        try testing.expect(p.state == .ready);
+        inc.deadline_ms = 0;
+    }
+
+    // Zero-entry keepalive keeps the fetch alive and never finishes it.
+    b.d.onManifest(p, .{
+        .ver = ver,
+        .path = "m.bin",
+        .total_size = size,
+        .start_off = 0,
+        .entries_raw = &.{},
+    });
+    {
+        const inc = b.d.incoming.getPtr("m.bin").?;
+        try testing.expectEqual(@as(u64, 64 * 1024), inc.rdc.?.manifest_cursor);
+        try testing.expectEqual(@as(usize, 1), inc.rdc.?.segs.items.len);
+        try testing.expect(!inc.rdc.?.manifest_done);
+        try testing.expect(inc.deadline_ms > 0);
+        try testing.expect(p.state == .ready);
+    }
+
+    // Fail and retry on the same peer: a late frame above the new cursor is
+    // ignored because the fetch restarted.
+    b.d.failFetch("m.bin", p.node_id, "test restart");
+    try testing.expect(!b.d.incoming.getPtr("m.bin").?.active);
+    const retry_at = b.d.incoming.getPtr("m.bin").?.retry_at_ms;
+    try testing.expect(retry_at > 0);
+    b.d.checkFetchDeadlines(retry_at);
+    {
+        const inc = b.d.incoming.getPtr("m.bin").?;
+        try testing.expect(inc.active);
+        try testing.expect(inc.rdc != null);
+        try testing.expect(inc.rdc.?.restarted);
+        try testing.expectEqual(@as(u64, 0), inc.rdc.?.manifest_cursor);
+        try testing.expectEqual(@as(usize, 0), inc.rdc.?.segs.items.len);
+    }
+    const raw2 = try testManifestRaw(&.{64 * 1024});
+    defer testing.allocator.free(raw2);
+    b.d.onManifest(p, .{
+        .ver = ver,
+        .path = "m.bin",
+        .total_size = size,
+        .start_off = 64 * 1024,
+        .entries_raw = raw2,
+    });
+    {
+        const inc = b.d.incoming.getPtr("m.bin").?;
+        try testing.expect(p.state == .ready);
+        try testing.expect(inc.rdc != null);
+        try testing.expectEqual(@as(u64, 0), inc.rdc.?.manifest_cursor);
+        try testing.expectEqual(@as(usize, 0), inc.rdc.?.segs.items.len);
+    }
+
+    const rawfull = try testManifestRaw(&.{ 64 * 1024, 64 * 1024 });
+    defer testing.allocator.free(rawfull);
+    b.d.onManifest(p, .{
+        .ver = ver,
+        .path = "m.bin",
+        .total_size = size,
+        .start_off = 0,
+        .entries_raw = rawfull,
+    });
+    {
+        const inc = b.d.incoming.getPtr("m.bin").?;
+        try testing.expect(inc.rdc.?.manifest_done);
+        try testing.expectEqual(size, inc.rdc.?.manifest_cursor);
+    }
+}
+
+test "manifest frames above the cursor without a restart drop the connection" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const p = readyPeerOf(b);
+    b.d.rdc_enabled = true;
+    b.d.rdc_min = 64 * 1024;
+    const sha = [_]u8{0x66} ** 32;
+    const ver = contentset.Version{ .origin = p.node_id, .seq = 1 };
+    const size: u64 = 128 * 1024;
+    b.d.startFetch(p, "d.bin", ver, size, sha, 0o644, 0, 0);
+    const raw = try testManifestRaw(&.{64 * 1024});
+    defer testing.allocator.free(raw);
+    b.d.onManifest(p, .{
+        .ver = ver,
+        .path = "d.bin",
+        .total_size = size,
+        .start_off = 1,
+        .entries_raw = raw,
+    });
+    try testing.expect(p.state == .closed);
+}
+
+test "malformed manifest frames still drop even below the cursor" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const p = readyPeerOf(b);
+    b.d.rdc_enabled = true;
+    b.d.rdc_min = 64 * 1024;
+    const sha = [_]u8{0x77} ** 32;
+    const ver = contentset.Version{ .origin = p.node_id, .seq = 2 };
+    const size: u64 = 128 * 1024;
+    b.d.startFetch(p, "x.bin", ver, size, sha, 0o644, 0, 0);
+    const raw1 = try testManifestRaw(&.{64 * 1024});
+    defer testing.allocator.free(raw1);
+    b.d.onManifest(p, .{
+        .ver = ver,
+        .path = "x.bin",
+        .total_size = size,
+        .start_off = 0,
+        .entries_raw = raw1,
+    });
+    try testing.expect(p.state == .ready);
+    const rawbad = try testManifestRaw(&.{ 64 * 1024, 64 * 1024, 1 });
+    defer testing.allocator.free(rawbad);
+    b.d.onManifest(p, .{
+        .ver = ver,
+        .path = "x.bin",
+        .total_size = size,
+        .start_off = 0,
+        .entries_raw = rawbad,
+    });
+    try testing.expect(p.state == .closed);
+}
+
+test "sender heartbeats pending manifest cuts without finishing them" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const peer_a = readyPeerOf(a); // A -> B, id = B
+    const peer_b = readyPeerOf(b); // B -> A, id = A
+    b.d.rdc_enabled = true;
+    b.d.rdc_min = 64 * 1024;
+    const sha = [_]u8{0x88} ** 32;
+    const ver = contentset.Version{ .origin = peer_b.node_id, .seq = 6 };
+    const size: u64 = 128 * 1024;
+    b.d.startFetch(peer_b, "hb.bin", ver, size, sha, 0o644, 0, 0);
+    try testing.expect(b.d.incoming.getPtr("hb.bin").?.rdc != null);
+    b.d.incoming.getPtr("hb.bin").?.deadline_ms = 1;
+
+    try a.d.addInflight("hb.bin", ver, size, peer_a.node_id);
+    defer a.d.freeInflight("hb.bin");
+    const now = peer_mod.nowMs();
+    a.d.manifest_inflight.getPtr("hb.bin").?.waiters.items[0].last_ms = now - manifest_heartbeat_ms;
+    a.d.sendManifestHeartbeats(now);
+    try testing.expect(a.d.manifest_inflight.getPtr("hb.bin").?.waiters.items[0].last_ms >= now);
+
+    // Only B runs: it reads the heartbeat while A never processes B's
+    // CHUNK_REQ.
+    settle(&.{b}, 100);
+    const inc = b.d.incoming.getPtr("hb.bin").?;
+    try testing.expect(inc.active);
+    try testing.expectEqual(@as(u64, 0), inc.rdc.?.manifest_cursor);
+    try testing.expect(!inc.rdc.?.manifest_done);
+    try testing.expect(inc.deadline_ms > 1);
+}
+
+test "manifest cut failure NACKs waiters and downgrades to a whole-file pull" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const peer_a = readyPeerOf(a);
+    const peer_b = readyPeerOf(b);
+    b.d.rdc_enabled = true;
+    b.d.rdc_min = 64 * 1024;
+    const sha = [_]u8{0x99} ** 32;
+    const ver = contentset.Version{ .origin = peer_b.node_id, .seq = 7 };
+    const size: u64 = 128 * 1024;
+    b.d.startFetch(peer_b, "nf.bin", ver, size, sha, 0o644, 0, 0);
+    try testing.expect(b.d.incoming.getPtr("nf.bin").?.rdc != null);
+
+    try a.d.addInflight("nf.bin", ver, size, peer_a.node_id);
+    var res = ManifestResult{
+        .job = .{
+            .path = try a.d.alloc.dupe(u8, "nf.bin"),
+            .abs = try a.d.alloc.dupe(u8, "/nonexistent"),
+            .ver = ver,
+        },
+        .err = error.InputOutput,
+    };
+    a.d.onManifestReady(&res);
+    settle(&.{b}, 100);
+
+    const inc = b.d.incoming.getPtr("nf.bin").?;
+    try testing.expect(inc.rdc == null);
+    try testing.expect(inc.rdc_disabled);
+    try testing.expect(inc.active);
+    try testing.expect(peer_b.state == .ready);
+}
+
+test "sender serves fetch data while another path's manifest cut is pending" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const peer_a = readyPeerOf(a);
+    const peer_b = readyPeerOf(b);
+    const sha = [_]u8{0xaa} ** 32;
+    const ver = contentset.Version{ .origin = peer_a.node_id, .seq = 11 };
+    const cut_ver = contentset.Version{ .origin = peer_a.node_id, .seq = 12 };
+    try a.tmp.dir.writeFile(.{ .sub_path = "tree/small.bin", .data = "hello served fetch" });
+    a.d.upsertFromWire("small.bin", ver, false, 0o644, 19, 0, 0, sha);
+    try a.d.addInflight("cut.bin", cut_ver, 100, peer_a.node_id);
+    a.d.onMessage(peer_a, .{ .fetch_req = .{
+        .ver = ver,
+        .offset = 1,
+        .len = 10,
+        .path = "small.bin",
+    } });
+    settle(&.{b}, 50);
+    try testing.expect(peer_b.rx_bytes_total > 0);
+    a.d.freeInflight("cut.bin");
+}
+
+test "retrying a failed fetch works without reconnect and advances the watermark" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    try b.d.cs.setJoined();
+    const p = readyPeerOf(b);
+    const sender = p.node_id;
+    const sha = [_]u8{0xab} ** 32;
+    const ver = contentset.Version{ .origin = sender, .seq = 1 };
+    const entry = protocol.ResyncEntry{
+        .ver = ver,
+        .is_dir = false,
+        .state = .live,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "retry.txt",
+        .sha256 = sha,
+        .jseq = 7,
+    };
+    b.d.onResyncEntry(p, entry);
+    try testing.expect(b.d.incoming.getPtr("retry.txt").?.active);
+    b.d.onResyncDone(p, .{ .count = 1, .journal_head = 7 });
+    try testing.expectEqual(@as(u64, 6), b.d.cs.journalWm(sender));
+
+    // Source NACK-missing: the only peer is marked tried and the fetch
+    // waits for the capped retry delay instead of dropping the peer.
+    b.d.onMessage(p, .{ .nack = .{ .ver = ver, .code = Daemon.nack_missing, .path = "retry.txt" } });
+    {
+        const inc = b.d.incoming.getPtr("retry.txt").?;
+        try testing.expect(!inc.active);
+        try testing.expect(inc.retry_at_ms > 0);
+    }
+    try testing.expectEqual(@as(usize, 1), b.ready());
+    try testing.expect(p.state == .ready);
+    try testing.expectEqual(@as(u64, 6), b.d.cs.journalWm(sender));
+
+    const retry_at = b.d.incoming.getPtr("retry.txt").?.retry_at_ms;
+    b.d.checkFetchDeadlines(retry_at);
+    {
+        const inc = b.d.incoming.getPtr("retry.txt").?;
+        try testing.expect(inc.active);
+        try testing.expectEqual(@as(usize, 1), p.active_fetches.items.len);
+        try testing.expectEqual(@as(u64, 1), inc.retries);
+    }
+    try testing.expectEqual(@as(usize, 1), b.ready());
+    try testing.expect(p == readyPeerOf(b));
+
+    // Applying the retried version releases the resync hold.
+    b.d.upsertFromWire("retry.txt", ver, false, entry.mode, entry.size, 0, 0, sha);
+    try testing.expectEqual(@as(u64, 7), b.d.cs.journalWm(sender));
+    try testing.expect(!b.d.incoming.contains("retry.txt"));
+}
+
+test "rename retargets an active fetch instead of cancelling it" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0xcd} ** 32;
+    const old_ver = contentset.Version{ .origin = p.node_id, .seq = 1 };
+    const new_ver = contentset.Version{ .origin = p.node_id, .seq = 2 };
+    b.d.startFetch(p, "old.txt", old_ver, 4096, sha, 0o600, 123, 456);
+    try testing.expect(b.d.incoming.getPtr("old.txt").?.active);
+
+    try p.noteRemoteMove(1, "old.txt", new_ver, false, peer_mod.nowMs());
+    b.d.onMoveTo(p, .{ .ver = new_ver, .is_dir = false, .cookie = 1, .path = "new.txt" });
+    try testing.expect(!b.d.incoming.contains("old.txt"));
+    const inc = b.d.incoming.getPtr("new.txt") orelse return error.NoRetargetedFetch;
+    try testing.expect(inc.active);
+    try testing.expect(inc.ver.eql(new_ver));
+    try testing.expectEqual(@as(u64, 4096), inc.size);
+    try testing.expectEqual(sha, inc.sha256);
+    try testing.expectEqual(@as(u16, 0o600), inc.mode);
+    try testing.expectEqual(@as(i64, 123), inc.mtime_sec);
+    try testing.expectEqual(@as(u32, 456), inc.mtime_nsec);
+    try testing.expectEqual(@as(usize, 1), p.active_fetches.items.len);
+    try testing.expect(std.mem.eql(u8, p.active_fetches.items[0], "new.txt"));
+}
+
+test "rename retargets a queued fetch and a tombstone cancels it" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0xde} ** 32;
+    var name_buf: [32]u8 = undefined;
+    for (0..max_active_fetches_per_peer) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "f-{d}", .{i});
+        b.d.startFetch(p, name, .{ .origin = p.node_id, .seq = @intCast(i + 10) }, 64, sha, 0o644, 0, 0);
+    }
+    try testing.expectEqual(max_active_fetches_per_peer, p.active_fetches.items.len);
+    const old_ver = contentset.Version{ .origin = p.node_id, .seq = 1 };
+    const new_ver = contentset.Version{ .origin = p.node_id, .seq = 2 };
+    b.d.startFetch(p, "oldq", old_ver, 4096, sha, 0o640, 77, 88);
+    try testing.expect(!b.d.incoming.getPtr("oldq").?.active);
+    try testing.expect(b.d.incoming.getPtr("oldq").?.queue_node != none_u32);
+
+    try p.noteRemoteMove(2, "oldq", new_ver, false, peer_mod.nowMs());
+    b.d.onMoveTo(p, .{ .ver = new_ver, .is_dir = false, .cookie = 2, .path = "newq" });
+    try testing.expect(!b.d.incoming.contains("oldq"));
+    const inc = b.d.incoming.getPtr("newq") orelse return error.NoRetargetedQueue;
+    try testing.expect(!inc.active);
+    try testing.expect(inc.queue_node != none_u32);
+    try testing.expect(inc.ver.eql(new_ver));
+    try testing.expectEqual(@as(u64, 4096), inc.size);
+    try testing.expectEqual(sha, inc.sha256);
+    try testing.expectEqual(@as(u16, 0o640), inc.mode);
+    try testing.expectEqual(@as(i64, 77), inc.mtime_sec);
+    try testing.expectEqual(@as(u32, 88), inc.mtime_nsec);
+
+    b.d.onTombstone(p, .{
+        .ver = .{ .origin = p.node_id, .seq = 99 },
+        .is_dir = false,
+        .path = "newq",
+    });
+    try testing.expect(!b.d.incoming.contains("newq"));
+}
+
+test "the fetch queue is unbounded metadata and reports queued and active gauges" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0xef} ** 32;
+    const total = 9000;
+    var name_buf: [32]u8 = undefined;
+    for (0..total) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "q-{d}", .{i});
+        b.d.startFetch(p, name, .{ .origin = p.node_id, .seq = @intCast(i + 1) }, 64, sha, 0o644, 0, 0);
+    }
+    try testing.expectEqual(@as(usize, total), b.d.incoming.count());
+    try testing.expectEqual(max_active_fetches_per_peer, p.active_fetches.items.len);
+    var queued: usize = 0;
+    var it = b.d.incoming.iterator();
+    while (it.next()) |e| {
+        if (!e.value_ptr.active and !e.value_ptr.completing and e.value_ptr.queue_node != none_u32) queued += 1;
+    }
+    try testing.expectEqual(@as(usize, total - max_active_fetches_per_peer), queued);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(b.d.alloc);
+    b.d.handleCtl("metrics\n", &out);
+    try testing.expect(std.mem.indexOf(u8, out.items, "brfs_fetch_queued{node=\"node-b\"} 8872\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "brfs_fetch_active{node=\"node-b\"} 128\n") != null);
+}
+
+test "queued and active fetches survive a peer disconnect" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0xfa} ** 32;
+    var name_buf: [32]u8 = undefined;
+    for (0..max_active_fetches_per_peer + 1) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "d-{d}", .{i});
+        b.d.startFetch(p, name, .{ .origin = p.node_id, .seq = @intCast(i + 1) }, 64, sha, 0o644, 0, 0);
+    }
+    try testing.expectEqual(@as(usize, max_active_fetches_per_peer), p.active_fetches.items.len);
+    try testing.expect(!b.d.incoming.getPtr("d-128").?.active);
+    try testing.expect(b.d.incoming.getPtr("d-128").?.queue_node != none_u32);
+
+    b.d.dropPeer(p, peer_mod.nowMs(), "test link down");
+    try testing.expect(p.state == .closed);
+    try testing.expectEqual(@as(usize, max_active_fetches_per_peer + 1), b.d.incoming.count());
+    try testing.expect(!b.d.incoming.getPtr("d-0").?.active);
+    try testing.expect(b.d.incoming.getPtr("d-0").?.queue_node != none_u32);
+    try testing.expect(!b.d.incoming.getPtr("d-128").?.active);
+    try testing.expect(b.d.incoming.getPtr("d-128").?.queue_node != none_u32);
 }
