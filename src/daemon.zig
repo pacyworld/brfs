@@ -2154,6 +2154,7 @@ pub const Daemon = struct {
     }
 
     fn startFetchHold(self: *Daemon, p: *Peer, path: []const u8, ver: Version, size: u64, sha: [32]u8, mode: u16, mtime_sec: i64, mtime_nsec: u32, hold_seq: u64) void {
+        if (!self.holdEntry(p, path, hold_seq, ver)) return;
         var meta = Incoming{ .ver = ver, .size = size, .sha256 = sha, .mode = mode, .mtime_sec = mtime_sec, .mtime_nsec = mtime_nsec, .deadline_ms = peer_mod.nowMs() + fetch_timeout_ms };
         // Gap #10: the announce/resync source is always the FIRST choice.
         meta.markTried(p.node_id);
@@ -2161,11 +2162,6 @@ pub const Daemon = struct {
         if (!gop.found_existing)
             gop.key_ptr.* = self.alloc.dupe(u8, path) catch return;
         gop.value_ptr.* = meta;
-        if (p.state == .ready) {
-            p.addWmHold(path, hold_seq, ver) catch |err| {
-                log(.err, "cannot hold watermark for {s}: {s}", .{ path, @errorName(err) });
-            };
-        }
 
         // A fetch already in flight for this path is stale by definition
         // (this announce carries the version we actually want now).
@@ -3321,6 +3317,19 @@ pub const Daemon = struct {
 
     // ---- resync ----
 
+    /// Record a hold before applying a RESYNC entry or starting a fetch.
+    /// If the hold allocation fails the persisted watermark is still safe:
+    /// drop the peer so the next diff replays the entry.
+    fn holdEntry(self: *Daemon, p: *Peer, path: []const u8, seq: u64, ver: Version) bool {
+        if (p.state != .ready) return true;
+        p.addWmHold(path, seq, ver) catch |err| {
+            log(.err, "cannot hold watermark for {s}: {s}; dropping {s}", .{ path, @errorName(err), p.name() });
+            self.dropPeer(p, peer_mod.nowMs(), "cannot hold resync watermark");
+            return false;
+        };
+        return true;
+    }
+
     /// Publish the safe journal watermark for a peer and echo it as our
     /// ack claim.  A watermark never moves past an unfinished fetch: known
     /// entry seqs cap it below the earliest hold, and an unknown-seq hold
@@ -3522,7 +3531,11 @@ pub const Daemon = struct {
         // Highest contiguous journal seq seen in this stream (full-pull
         // entries carry jseq 0 and only advance it at DONE).
         if (m.jseq > p.wm_candidate) p.wm_candidate = m.jseq;
-        switch (resync.entryAction(&self.cs, m)) {
+        const action = resync.entryAction(&self.cs, m);
+        if (action != .ignore) {
+            if (!self.holdEntry(p, m.path, m.jseq, m.ver)) return;
+        }
+        switch (action) {
             .ignore => {
                 if (self.cs.lookup(m.path)) |rec| self.releaseWmHolds(m.path, rec.ver);
             },
@@ -3541,16 +3554,13 @@ pub const Daemon = struct {
                 // entry (the same record streams from every ready peer on
                 // a multi-peer RESYNC — without this, C's pull from A and B
                 // double-fetched and the two completion jobs shared one
-                // staging path: the second rename found it gone).
+                // staging path: the second rename found it gone).  The
+                // entry's own hold was taken above even when an older
+                // entry loses to that in-flight fetch.
                 var have_fetch = false;
                 if (self.incoming.get(m.path)) |inc| {
                     switch (contentset.relate(m.ver, inc.ver)) {
-                        .same, .older, .conflict_stored_wins => {
-                            have_fetch = true;
-                            p.addWmHold(m.path, m.jseq, m.ver) catch |err| {
-                                log(.err, "cannot hold watermark for {s}: {s}", .{ m.path, @errorName(err) });
-                            };
-                        },
+                        .same, .older, .conflict_stored_wins => have_fetch = true,
                         else => {},
                     }
                 }
@@ -3558,7 +3568,7 @@ pub const Daemon = struct {
                     if (m.is_dir) {
                         const abs = self.inst.absPath(m.path) catch return;
                         defer self.alloc.free(abs);
-                        std.fs.cwd().makePath(abs) catch {};
+                        std.fs.cwd().makePath(abs) catch return;
                         self.upsertFromWire(m.path, m.ver, true, m.mode, 0, m.mtime_sec, m.mtime_nsec, m.sha256);
                     } else {
                         self.startFetchHold(p, m.path, m.ver, m.size, m.sha256, m.mode, m.mtime_sec, m.mtime_nsec, m.jseq);
