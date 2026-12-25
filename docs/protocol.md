@@ -113,12 +113,15 @@ entry; every member additionally rewrites each live descendant's record
 to the new path under the rename's version (identically on all nodes, so
 no per-child wire traffic is needed), tombstones the old paths, and —
 receiver side only — retargets in-flight child installs and re-fetches
-bytes that never landed. A child whose new content is still being
-installed keeps a placeholder old-version record at the new path until
-the retargeted fetch lands at the rename version; its watermark hold
-follows the rename and is released only after that install. Because the
-sender's translation is itself journaled, diff streams carry the child
-rows: an offline joiner fetches `new/child`, never a NACK'd `old/child`.
+bytes that never landed. Renames apply immediately, even while a child
+install is completing: the new path keeps a placeholder old-version
+record until the retargeted fetch lands at the rename version, and the
+old path is tombstoned. The worker's late result at the old path is
+superseded and reverted; empty old directories it recreated are removed
+and their events echo-suppressed. A watermark hold follows the rename
+and is released only after the new fetch installs. Because the sender's
+translation is itself journaled, diff streams carry the child rows: an
+offline joiner fetches `new/child`, never a NACK'd `old/child`.
 
 Contiguity is the soundness argument and it is why this mode cannot
 repeat the vector catastrophe: journal seqs are per-sender monotonic and
@@ -355,10 +358,14 @@ restarted, just like late manifest frames; malformed or out-of-order data
 on a non-restarted attempt still fails it. A failed or stalled fetch
 never triggers a full-mesh RESYNC;
 it tries an allowed alternate source, then retries on the capped backoff
-without reconnect. Renames retarget queued, active and completing
-fetches to the new path; a completing install lands under the new name,
-and the new path is not recorded at the rename version while its bytes
-are still the old content. A failed activation after leaving the queue
+without reconnect. Renames apply at once for queued, active and
+completing fetches: the new path gets a placeholder old-version record,
+the watermark hold moves, and the content is fetched again under the new
+name at the rename version. A completing worker result at the old path
+is superseded and reverted, and any old directory it recreated is removed
+and echo-suppressed so it is never announced. The new path is not
+recorded at the rename version while its bytes are still the old
+content. A failed activation after leaving the queue
 arms a retry instead of losing the fetch. `brfs_fetch_queued` and
 `brfs_fetch_active` report the scheduler queues.
 

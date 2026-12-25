@@ -215,10 +215,6 @@ const Incoming = struct {
     /// source NACKs a CHUNK_REQ: the fetch restarts as a plain pull.
     rdc: ?RdcFetch = null,
     rdc_disabled: bool = false,
-    /// A completing fetch redirected by a rename: the install result lands
-    /// under this path at this version instead of the original path.
-    renamed_to: ?[]u8 = null,
-    renamed_ver: Version = .{},
 
     fn markTried(self: *Incoming, node_id: u64) void {
         if (self.wasTried(node_id)) return;
@@ -239,15 +235,6 @@ const Incoming = struct {
 const fetch_timeout_ms: i64 = 30_000;
 const retry_delay_initial_ms: i64 = 1_000;
 const retry_delay_max_ms: i64 = 30_000;
-
-/// Directory rename waiting for its completing child fetches to land before
-/// it is applied; holds the peer's watermark until then.
-const DeferredRename = struct {
-    from: []u8,
-    to: []u8,
-    ver: Version,
-    source_id: u64,
-};
 /// Named cap on active fetches per peer; the byte budget (fetch_window)
 /// bounds queued request bytes separately.
 const max_active_fetches_per_peer: usize = 128;
@@ -738,7 +725,6 @@ pub const Daemon = struct {
     queue_free: u32 = none_u32,
     source_queues: std.AutoHashMap(u64, SourceQueue),
     retry_heap: std.ArrayList(RetryItem) = .empty,
-    deferred_renames: std.ArrayList(DeferredRename) = .empty,
     orphan_owners: std.ArrayList(u64) = .empty,
     activating_queue: bool = false,
     queue_dirty: bool = false,
@@ -2287,10 +2273,6 @@ pub const Daemon = struct {
                 rs.deinit(self.alloc);
                 old.rdc = null;
             }
-            if (old.renamed_to) |np| {
-                self.alloc.free(np);
-                old.renamed_to = null;
-            }
             self.detachFetch(path, old);
         }
         if (!was_completing and self.inst.fetchInProgress(path))
@@ -2319,18 +2301,13 @@ pub const Daemon = struct {
         }
     }
 
-    /// Retarget a queued/active fetch (or a completing install) to a renamed
-    /// path, keeping its metadata and moving the watermark hold with it.
+    /// Retarget a queued, active or completing fetch to a renamed path,
+    /// keeping its metadata and moving the watermark hold with it.  A
+    /// completing install keeps the worker's old-path result; that result
+    /// is superseded and reverted when it lands, and the content is fetched
+    /// again under the new name at the rename version.
     fn retargetFetch(self: *Daemon, p: *Peer, old_path: []const u8, new_path: []const u8, new_ver: Version) bool {
         const inc = self.incoming.getPtr(old_path) orelse return false;
-        if (inc.completing) {
-            const owned = self.alloc.dupe(u8, new_path) catch return false;
-            if (inc.renamed_to) |np| self.alloc.free(np);
-            inc.renamed_to = owned;
-            inc.renamed_ver = new_ver;
-            self.moveWmHolds(old_path, new_path, new_ver);
-            return true;
-        }
         const meta = inc.*;
         self.abortIncoming(old_path);
         self.moveWmHolds(old_path, new_path, new_ver);
@@ -2951,88 +2928,10 @@ pub const Daemon = struct {
         self.requeueFailedFetch(path, source_id, why);
     }
 
-    /// Apply the old-content rename after a completing fetch's install
-    /// failed: move the old file/placeholder record to the new path and let
-    /// the retry fetch the new content at the rename version there.
-    fn applyDeferredFileRenamePlaceholder(self: *Daemon, from: []const u8, to: []const u8, new_ver: Version) void {
-        const rec_copy: ?contentset.Record = if (self.cs.lookup(from)) |r| r.* else null;
-        _ = self.renamePathWithEcho(from, to);
-        if (rec_copy) |rc| {
-            var dst = rc;
-            dst.state = .live; // keep the old content version as a placeholder
-            if (self.inst.absPath(to)) |abs_to| {
-                defer self.alloc.free(abs_to);
-                if (installer.statPath(abs_to)) |st| {
-                    dst.id = .{ .fsid = self.tree_fsid, .fileid = @intCast(st.ino), .gen = @intCast(st.gen) };
-                    dst.size = @intCast(@max(st.size, 0));
-                    dst.mtime_sec = @intCast(st.mtim.sec);
-                    dst.mtime_nsec = @intCast(@max(st.mtim.nsec, 0));
-                } else |_| {}
-            } else |_| {}
-            self.cs.upsert(to, dst) catch {};
-            var tomb = dst;
-            tomb.state = .deleted;
-            tomb.ver = new_ver;
-            self.cs.upsert(from, tomb) catch {};
-            if (!rc.is_dir and rc.size >= self.rdc_min) self.rdcRenamePath(from, to);
-        } else {
-            var tomb = contentset.Record{ .ver = new_ver, .state = .deleted };
-            if (self.cs.lookup(from)) |old| tomb.id = old.id;
-            self.cs.upsert(from, tomb) catch {};
-        }
-        self.releaseWmHolds(from, new_ver);
-    }
-
     /// Retry a completing fetch whose worker install failed.
     fn retryCompletingFetch(self: *Daemon, path: []const u8, ver: Version, source_id: u64, why: []const u8) void {
         const inc = self.incoming.getPtr(path) orelse return;
         if (!inc.ver.eql(ver) or !inc.completing) return;
-        if (inc.renamed_to) |new_path| {
-            const new_ver = inc.renamed_ver;
-            const meta = inc.*;
-            const np_owned = self.alloc.dupe(u8, new_path) catch return;
-            defer self.alloc.free(np_owned);
-            const np = np_owned;
-            inc.completing = false;
-            inc.active = false;
-            inc.outstanding = 0;
-            self.applyDeferredFileRenamePlaceholder(path, np, new_ver);
-            if (self.incoming.fetchRemove(path)) |kv| self.freeIncoming(kv);
-            const key = self.alloc.dupe(u8, np) catch return;
-            const gop = self.incoming.getOrPut(np) catch {
-                self.alloc.free(key);
-                return;
-            };
-            if (gop.found_existing) {
-                self.alloc.free(key);
-                if (gop.value_ptr.active) _ = self.cancelActiveFetch(np, gop.value_ptr);
-                if (gop.value_ptr.rdc) |*rs| rs.deinit(self.alloc);
-                if (gop.value_ptr.renamed_to) |old_np| self.alloc.free(old_np);
-                self.detachFetch(np, gop.value_ptr);
-            } else {
-                gop.key_ptr.* = key;
-            }
-            gop.value_ptr.* = Incoming{
-                .ver = new_ver,
-                .size = meta.size,
-                .sha256 = meta.sha256,
-                .mode = meta.mode,
-                .mtime_sec = meta.mtime_sec,
-                .mtime_nsec = meta.mtime_nsec,
-                .deadline_ms = 0,
-                .hint_id = meta.hint_id,
-                .restarted = true,
-                .tried = meta.tried,
-                .tried_n = meta.tried_n,
-                .retries = meta.retries,
-                .rdc_disabled = meta.rdc_disabled,
-            };
-            if (self.readyPeer(source_id) orelse self.readyPeer(meta.hint_id)) |q| {
-                _ = self.holdEntry(q, np, 0, new_ver);
-            }
-            self.requeueFailedFetch(np, source_id, why);
-            return;
-        }
         inc.completing = false;
         inc.active = false;
         inc.outstanding = 0;
@@ -3888,60 +3787,74 @@ pub const Daemon = struct {
 
     const nack_no_rdc: u16 = 3;
 
-    /// Completion result for a fetch redirected by a rename: move the
-    /// installed new content from the old path to the new one, tombstone the
-    /// old path, and record the new path at the rename version.
-    fn finishRenamedInstall(self: *Daemon, res: *installer.CompleteResult, old_path: []const u8, new_path: []const u8, new_ver: Version) void {
-        const old_abs = self.inst.absPath(old_path) catch return;
-        defer self.alloc.free(old_abs);
-        const new_abs = self.inst.absPath(new_path) catch return;
+    /// For a late install under an old directory that was renamed while the
+    /// child fetch was completing, find the live directory carrying the old
+    /// directory's inode identity.
+    fn renamedParentPath(self: *Daemon, old_path: []const u8) ?[]u8 {
+        const parent = std.fs.path.dirname(old_path) orelse return null;
+        if (parent.len == 0) return null;
+        const tomb = self.cs.lookup(parent) orelse return null;
+        if (tomb.state != .deleted or !tomb.is_dir or tomb.id.fileid == 0) return null;
+        const suffix = old_path[parent.len + 1 ..];
+        var it = self.cs.map.iterator();
+        while (it.next()) |e| {
+            const r = e.value_ptr;
+            if (r.state != .live or !r.is_dir) continue;
+            if (r.id.fsid == tomb.id.fsid and r.id.fileid == tomb.id.fileid)
+                return std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ e.key_ptr.*, suffix }) catch null;
+        }
+        return null;
+    }
+
+    /// Move a late child install to the renamed directory's new path only
+    /// when that path has no record yet and the pending fetch there expects
+    /// exactly this content.  The pending fetch stays in flight to verify it.
+    fn salvageRenamedChildInstall(self: *Daemon, res: *installer.CompleteResult, old_path: []const u8) bool {
+        if (res.job.quarantined != null) return false;
+        const new_path = self.renamedParentPath(old_path) orelse return false;
+        defer self.alloc.free(new_path);
+        if (self.cs.lookup(new_path) != null) return false;
+        const inc = self.incoming.get(new_path) orelse return false;
+        if (inc.size != res.job.size or !std.mem.eql(u8, &inc.sha256, &res.job.sha256)) return false;
+        const new_abs = self.inst.absPath(new_path) catch return false;
         defer self.alloc.free(new_abs);
-        var old_exists = true;
-        if (installer.statPath(old_abs)) |_| {} else |_| {
-            old_exists = false;
-        }
-        if (old_exists) {
-            if (std.fs.path.dirname(new_abs)) |dir| std.fs.cwd().makePath(dir) catch {};
-            if (self.inst.quarantine(new_path) catch null) |qn| self.alloc.free(qn);
+        if (installer.statPath(new_abs)) |_| return false else |_| {}
+        const old_abs = self.inst.absPath(old_path) catch return false;
+        defer self.alloc.free(old_abs);
+        _ = installer.statPath(old_abs) catch return false;
+        self.jr.noteEcho(old_path, .move_from, [_]u8{0} ** 32, 0) catch {};
+        self.jr.noteEchoRename(new_path, res.job.size, res.job.fileid, res.job.gen) catch {};
+        posix.rename(old_abs, new_abs) catch {
             self.jr.clearEcho(old_path);
-            self.jr.noteEcho(old_path, .move_from, [_]u8{0} ** 32, 0) catch {};
-            self.jr.noteEchoRename(new_path, res.job.size, res.job.fileid, res.job.gen) catch {};
-            posix.rename(old_abs, new_abs) catch |err| {
-                log(.warn, "install rename {s} -> {s} failed: {s}", .{ old_path, new_path, @errorName(err) });
-                self.jr.clearEcho(old_path);
-                self.jr.clearEcho(new_path);
-                self.retryCompletingFetch(old_path, res.job.ver, res.job.ack_peer, @errorName(err));
-                return;
-            };
-        } else {
-            const st = installer.statPath(new_abs) catch {
-                log(.warn, "install rename {s} -> {s}: target missing after worker install", .{ old_path, new_path });
-                self.retryCompletingFetch(old_path, res.job.ver, res.job.ack_peer, "rename target missing");
-                return;
-            };
-            if (@as(u64, @intCast(@max(st.size, 0))) != res.job.size) {
-                log(.warn, "install rename {s} -> {s}: target size mismatch", .{ old_path, new_path });
-                self.retryCompletingFetch(old_path, res.job.ver, res.job.ack_peer, "rename target size");
-                return;
-            }
-        }
+            self.jr.clearEcho(new_path);
+            return false;
+        };
         self.cs.learnId(self.tree_fsid, res.job.fileid, res.job.gen, new_path) catch {};
-        var tomb = contentset.Record{ .ver = new_ver, .state = .deleted };
-        if (self.cs.lookup(old_path)) |oldrec| tomb.id = oldrec.id;
-        self.cs.upsert(old_path, tomb) catch {};
-        self.releaseWmHolds(old_path, new_ver);
-        self.upsertFromWire(new_path, new_ver, false, res.job.mode, res.job.size, res.job.mtime_sec, res.job.mtime_nsec, res.job.sha256);
-        if (res.job.rdc_chunks.len > 0) {
-            self.rdcIndexAdd(new_path, res.job.rdc_chunks);
-            self.alloc.free(res.job.rdc_chunks);
-            res.job.rdc_chunks = &.{};
+        log(.info, "late install {s} relocated to renamed path {s}", .{ old_path, new_path });
+        return true;
+    }
+
+    /// Remove empty ancestor directories recreated by a worker installing
+    /// to an old path whose directory was renamed away.  Only tombstoned
+    /// directories are removed; echo markers swallow the creation and
+    /// removal events so the stale path is never announced.
+    fn cleanupSupersededParents(self: *Daemon, path: []const u8) void {
+        var cur = path;
+        while (std.fs.path.dirname(cur)) |parent| {
+            if (parent.len == 0) break;
+            const rec = self.cs.lookup(parent) orelse break;
+            if (rec.state != .deleted or !rec.is_dir) break;
+            const abs = self.inst.absPath(parent) catch break;
+            defer self.alloc.free(abs);
+            const st = installer.statPath(abs) catch break;
+            if (!installer.isDir(st)) break;
+            const fileid: u64 = @intCast(st.ino);
+            const gen: u64 = @intCast(st.gen);
+            self.jr.noteEchoRename(parent, 0, fileid, gen) catch {};
+            self.cs.dropId(self.tree_fsid, fileid);
+            std.fs.cwd().deleteDir(abs) catch break;
+            cur = parent;
         }
-        if (self.readyPeer(res.job.ack_peer)) |q|
-            self.pushTo(q, .{ .fetch_ack = .{ .ver = new_ver, .path = new_path, .sha256 = res.job.sha256 } });
-        log(.info, "installed renamed {s} -> {s} v=({x},{d}) size={d}", .{
-            old_path, new_path, new_ver.origin, new_ver.seq, res.job.size,
-        });
-        self.dropIncoming(old_path, res.job.ver);
     }
 
     /// Completion worker -> core: an install finished (or failed).
@@ -3960,18 +3873,9 @@ pub const Daemon = struct {
             log(.warn, "install {s} failed: {s}", .{ path, @errorName(err) });
             self.cs.dropId(self.tree_fsid, res.job.fileid);
             self.jr.clearEcho(path);
+            self.cleanupSupersededParents(path);
             self.retryCompletingFetch(path, res.job.ver, res.job.ack_peer, @errorName(err));
             return;
-        }
-
-        if (self.incoming.getPtr(path)) |inc| {
-            if (inc.completing and inc.ver.eql(res.job.ver)) {
-                if (inc.renamed_to) |new_path| {
-                    const new_ver = inc.renamed_ver;
-                    self.finishRenamedInstall(res, path, new_path, new_ver);
-                    return;
-                }
-            }
         }
 
         // A newer tombstone/record may have landed while the worker was
@@ -3989,6 +3893,12 @@ pub const Daemon = struct {
                     log(.info, "install {s} v=({x},{d}) superseded mid-flight; reverting", .{
                         path, res.job.ver.origin, res.job.ver.seq,
                     });
+                    if (self.salvageRenamedChildInstall(res, path)) {
+                        self.cleanupSupersededParents(path);
+                        self.dropIncoming(path, res.job.ver);
+                        self.releaseWmHolds(path, rec.ver);
+                        return;
+                    }
                     // NO clearEcho / NO marker replacement: the install's
                     // identity marker (set pre-submit) covers our revert
                     // too — the MOVE_TO + ATTRIB of the landing AND the
@@ -4005,6 +3915,7 @@ pub const Daemon = struct {
                     // journal's unchanged-check absorbs it (or it is a
                     // genuinely newer local edit, which MUST announce).
                     self.restoreQuarantined(path, res.job.quarantined);
+                    self.cleanupSupersededParents(path);
                     self.dropIncoming(path, res.job.ver);
                     self.releaseWmHolds(path, rec.ver);
                     return;
@@ -4054,7 +3965,6 @@ pub const Daemon = struct {
         if (v.queue_node != none_u32) self.removeQueueNodeRaw(v.queue_node);
         if (v.retry_index != none_u32) self.retryRemoveIndexRaw(v.retry_index, kv0.key);
         if (v.rdc) |*r| r.deinit(self.alloc);
-        if (v.renamed_to) |np| self.alloc.free(np);
         self.alloc.free(kv0.key);
     }
 
@@ -4077,7 +3987,6 @@ pub const Daemon = struct {
             .manifest => |*mr| self.onManifestReady(mr),
             .copy => |*cr| self.onCopyResult(cr),
         };
-        self.flushDeferredRenames();
     }
 
     fn onFetchAck(self: *Daemon, p: *Peer, m: protocol.FetchAck) void {
@@ -4168,29 +4077,6 @@ pub const Daemon = struct {
         return path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/';
     }
 
-    fn hasCompletingUnder(self: *Daemon, prefix: []const u8) bool {
-        var it = self.incoming.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.completing and pathUnderPrefix(e.key_ptr.*, prefix)) return true;
-        }
-        return false;
-    }
-
-    fn hasPendingUnder(self: *Daemon, prefix: []const u8) bool {
-        var it = self.incoming.iterator();
-        while (it.next()) |e| {
-            if (pathUnderPrefix(e.key_ptr.*, prefix)) return true;
-        }
-        return false;
-    }
-
-    fn anyReadyPeer(self: *Daemon) ?*Peer {
-        for (self.peers.items) |p| {
-            if (p.state == .ready) return p;
-        }
-        return null;
-    }
-
     fn renamePathWithEcho(self: *Daemon, from: []const u8, to: []const u8) bool {
         const abs_from = self.inst.absPath(from) catch return false;
         defer self.alloc.free(abs_from);
@@ -4216,63 +4102,6 @@ pub const Daemon = struct {
             return false;
         };
         return true;
-    }
-
-    fn deferDirectoryRename(self: *Daemon, p: *Peer, from: []const u8, to: []const u8, ver: Version) bool {
-        var paths: std.ArrayList([]u8) = .empty;
-        defer {
-            for (paths.items) |rp| self.alloc.free(rp);
-            paths.deinit(self.alloc);
-        }
-        var it = self.incoming.iterator();
-        while (it.next()) |e| {
-            const rp = e.key_ptr.*;
-            if (!pathUnderPrefix(rp, from)) continue;
-            paths.append(self.alloc, self.alloc.dupe(u8, rp) catch return false) catch return false;
-        }
-        const owned_from = self.alloc.dupe(u8, from) catch return false;
-        const owned_to = self.alloc.dupe(u8, to) catch {
-            self.alloc.free(owned_from);
-            return false;
-        };
-        self.deferred_renames.append(self.alloc, .{
-            .from = owned_from,
-            .to = owned_to,
-            .ver = ver,
-            .source_id = p.node_id,
-        }) catch {
-            self.alloc.free(owned_from);
-            self.alloc.free(owned_to);
-            return false;
-        };
-        for (paths.items) |rp| {
-            const suffix = rp[from.len + 1 ..];
-            const newp = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ to, suffix }) catch continue;
-            defer self.alloc.free(newp);
-            self.moveWmHolds(rp, newp, ver);
-        }
-        return true;
-    }
-
-    fn flushDeferredRenames(self: *Daemon) void {
-        var i: usize = 0;
-        while (i < self.deferred_renames.items.len) {
-            const item = self.deferred_renames.items[i];
-            if (self.hasCompletingUnder(item.from)) {
-                i += 1;
-                continue;
-            }
-            const source = if (item.source_id != 0) self.readyPeer(item.source_id) else null;
-            const peer = source orelse self.anyReadyPeer();
-            if (peer == null and self.hasPendingUnder(item.from)) {
-                i += 1;
-                continue;
-            }
-            const dr = self.deferred_renames.orderedRemove(i);
-            defer self.alloc.free(dr.from);
-            defer self.alloc.free(dr.to);
-            self.applyDirRenameMove(peer, dr.from, dr.to, dr.ver);
-        }
     }
 
     fn applyDirRenameMove(self: *Daemon, p: ?*Peer, from: []const u8, to: []const u8, ver: Version) void {
@@ -4302,6 +4131,11 @@ pub const Daemon = struct {
             var tomb = dst;
             tomb.state = .deleted;
             tomb.ver = ver;
+            self.cs.upsert(from, tomb) catch {};
+            self.releaseWmHolds(from, ver);
+        } else {
+            var tomb = contentset.Record{ .ver = ver, .is_dir = true, .state = .deleted };
+            if (self.cs.lookup(from)) |old| tomb.id = old.id;
             self.cs.upsert(from, tomb) catch {};
             self.releaseWmHolds(from, ver);
         }
@@ -4446,6 +4280,16 @@ pub const Daemon = struct {
                 const suffix = rp[from.len + 1 ..];
                 const newp = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ to, suffix }) catch continue;
                 defer self.alloc.free(newp);
+                if (self.cs.lookup(rp)) |oldr| {
+                    if (oldr.state != .deleted) {
+                        var tomb = oldr.*;
+                        tomb.state = .deleted;
+                        tomb.ver = ver;
+                        self.cs.upsert(rp, tomb) catch {};
+                    }
+                } else {
+                    self.cs.upsert(rp, .{ .ver = ver, .is_dir = false, .state = .deleted }) catch {};
+                }
                 _ = self.retargetFetch(peer, rp, newp, ver);
             }
         }
@@ -4462,31 +4306,16 @@ pub const Daemon = struct {
         };
         defer p.freeMove(&mv);
 
-        // A completing fetch cannot be retargeted through the staging
-        // machinery; remember the rename and finish it when its install
-        // result lands.  A directory rename waits for completing children.
-        if (!m.is_dir) {
-            if (self.incoming.getPtr(mv.path)) |inc| {
-                if (inc.completing) {
-                    if (self.retargetFetch(p, mv.path, m.path, m.ver)) {
-                        log(.info, "deferred rename {s} -> {s} v=({x},{d}) for completing fetch", .{
-                            mv.path, m.path, m.ver.origin, m.ver.seq,
-                        });
-                        return;
-                    }
-                }
-            }
-        } else if (self.hasCompletingUnder(mv.path)) {
-            if (self.deferDirectoryRename(p, mv.path, m.path, m.ver)) {
-                log(.info, "deferred rename {s} -> {s} v=({x},{d}) for completing child", .{
-                    mv.path, m.path, m.ver.origin, m.ver.seq,
-                });
-                return;
-            }
-        }
-
         const from_rec = self.cs.lookup(mv.path);
         if (from_rec == null) {
+            if (self.incoming.getPtr(mv.path)) |inc| {
+                if (inc.completing) {
+                    // The old worker result must be superseded even though
+                    // there was no prior record to reuse as a tombstone.
+                    const tomb = contentset.Record{ .ver = m.ver, .is_dir = m.is_dir, .state = .deleted };
+                    self.cs.upsert(mv.path, tomb) catch {};
+                }
+            }
             if (!(p.state == .ready and self.retargetFetch(p, mv.path, m.path, m.ver)))
                 self.startFetchVer(p, m.path, m.ver);
             return;
@@ -5108,7 +4937,6 @@ pub const Daemon = struct {
         // keepalives.  No full RESYNC on a fetch failure.
         if (self.activation_work) self.activateAll();
         self.checkFetchDeadlines(now);
-        self.flushDeferredRenames();
         self.sendManifestHeartbeats(now);
 
         // Ring-seq checkpoint (USN analog resume point).
@@ -7449,16 +7277,14 @@ fn runRenameFetchCase(case: RenameFetchCase, is_dir: bool) !void {
 
     if (case == .queued) {
         b.d.abortIncoming("fill-0");
-        const moved = b.d.incoming.getPtr(new_path) orelse return error.MissingRetargetedFetch;
-        try testing.expect(moved.active);
     }
-    if (case != .completing) {
-        const moved = b.d.incoming.getPtr(new_path) orelse return error.MissingRetargetedFetch;
-        try testing.expect(moved.active);
-        b.d.onFetchData(p, .{ .ver = ren_ver, .offset = 0, .path = new_path, .data = new_data });
-        const completing = b.d.incoming.getPtr(new_path) orelse return error.MissingCompletingFetch;
-        try testing.expect(completing.completing);
-    }
+    // The rename applies at once and starts a fresh fetch at the new name,
+    // including when the old install was already completing.
+    const moved = b.d.incoming.getPtr(new_path) orelse return error.MissingRetargetedFetch;
+    try testing.expect(moved.active);
+    b.d.onFetchData(p, .{ .ver = ren_ver, .offset = 0, .path = new_path, .data = new_data });
+    const completing = b.d.incoming.getPtr(new_path) orelse return error.MissingCompletingFetch;
+    try testing.expect(completing.completing);
 
     finishTestInstalls(b);
 
@@ -7508,7 +7334,7 @@ test "review: directory rename with completing child lands new content at new na
     try runRenameFetchCase(.completing, true);
 }
 
-test "review: completing rename install failure retries under the new name" {
+test "review: failed old completing install does not disturb the retargeted fetch" {
     var pki = try testpki.Dir.init(testing.allocator);
     defer pki.deinit();
     const a, const b = try linkedPair(&pki);
@@ -7534,6 +7360,7 @@ test "review: completing rename install failure retries under the new name" {
     try p.noteRemoteMove(77, "r1", ren_ver, false, peer_mod.nowMs());
     b.d.onMoveTo(p, .{ .ver = ren_ver, .is_dir = false, .cookie = 77, .path = "r2" });
     try testing.expect(p.wm_holds.get("r2") != null);
+    try testing.expect(b.d.incoming.getPtr("r2").?.active);
 
     const popped = b.d.comp.popJob() orelse return error.NoJob;
     switch (popped) {
@@ -7548,14 +7375,11 @@ test "review: completing rename install failure retries under the new name" {
         else => return error.UnexpectedJob,
     }
     b.d.drainCompletions();
-    const failed = b.d.incoming.getPtr("r2") orelse return error.MissingRetry;
-    try testing.expect(failed.ver.eql(ren_ver));
-    try testing.expect(!failed.active);
-    try testing.expect(failed.retry_index != none_u32);
+    const fresh = b.d.incoming.getPtr("r2") orelse return error.MissingRetry;
+    try testing.expect(fresh.ver.eql(ren_ver));
+    try testing.expect(fresh.active);
+    try testing.expect(fresh.retry_index == none_u32);
     try testing.expect(p.wm_holds.get("r2") != null);
-    const at = failed.retry_at_ms;
-    b.d.processRetries(at);
-    try testing.expect(b.d.incoming.getPtr("r2").?.active);
     b.d.onFetchData(p, .{ .ver = ren_ver, .offset = 0, .path = "r2", .data = new_data });
     try testing.expect(b.d.incoming.getPtr("r2").?.completing);
     finishTestInstalls(b);
@@ -7571,4 +7395,168 @@ test "review: completing rename install failure retries under the new name" {
     try testing.expect(rec.ver.eql(ren_ver));
     try testing.expectEqualSlices(u8, &new_sha, &rec.sha256);
     try testing.expect(p.wm_holds.get("r2") == null);
+}
+
+test "REVIEW2 local edit of a renamed path survives a late old install" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const old_data = "old-local-edit-race";
+    const new_data = "new-local-edit-race";
+    const local_data = "local-edit-wins";
+    var old_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(old_data, &old_sha, .{});
+    var new_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(new_data, &new_sha, .{});
+    var local_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(local_data, &local_sha, .{});
+    const old_ver = contentset.Version{ .origin = p.node_id, .seq = 1 };
+    const new_ver = contentset.Version{ .origin = p.node_id, .seq = 2 };
+    const ren_ver = contentset.Version{ .origin = p.node_id, .seq = 3 };
+    try b.tmp.dir.writeFile(.{ .sub_path = "tree/r1", .data = old_data });
+    b.d.upsertFromWire("r1", old_ver, false, 0o644, old_data.len, 0, 0, old_sha);
+    b.d.startFetch(p, "r1", new_ver, new_data.len, new_sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = new_ver, .offset = 0, .path = "r1", .data = new_data });
+    try testing.expect(b.d.incoming.getPtr("r1").?.completing);
+    try p.noteRemoteMove(78, "r1", ren_ver, false, peer_mod.nowMs());
+    b.d.onMoveTo(p, .{ .ver = ren_ver, .is_dir = false, .cookie = 78, .path = "r2" });
+    try b.tmp.dir.writeFile(.{ .sub_path = "tree/r2", .data = local_data });
+    const local_ver = contentset.Version{ .origin = b.d.cs.local_origin, .seq = 1000 };
+    b.d.upsertFromWire("r2", local_ver, false, 0o644, local_data.len, 0, 0, local_sha);
+    finishTestInstalls(b);
+    const r2_abs = try b.d.inst.absPath("r2");
+    defer b.d.alloc.free(r2_abs);
+    const got = try std.fs.cwd().readFileAlloc(testing.allocator, r2_abs, 1 << 20);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, local_data, got);
+    try testing.expect(!onDisk(b, "r1"));
+    const rec = b.d.cs.lookup("r2") orelse return error.MissingNewRecord;
+    try testing.expect(rec.ver.eql(local_ver));
+    try testing.expectEqualSlices(u8, &local_sha, &rec.sha256);
+}
+
+// Installs new content for `from`, renames it to `to` while the install is
+// still with the worker, and leaves the worker result pending.
+fn renameWhileCompleting(b: *TestNode, p: *Peer, from: []const u8, mv_from: []const u8, mv_to: []const u8, is_dir: bool) !void {
+    const data = "new-content";
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+    const v3 = contentset.Version{ .origin = p.node_id, .seq = 3 };
+    b.d.startFetch(p, from, v3, data.len, sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = v3, .offset = 0, .path = from, .data = data });
+    try testing.expect(b.d.incoming.getPtr(from).?.completing);
+    try p.noteRemoteMove(42, mv_from, .{ .origin = p.node_id, .seq = 4 }, is_dir, peer_mod.nowMs());
+    b.d.onMoveTo(p, .{ .ver = .{ .origin = p.node_id, .seq = 4 }, .is_dir = is_dir, .cookie = 42, .path = mv_to });
+}
+
+fn onDisk(b: *TestNode, path: []const u8) bool {
+    const abs = b.d.inst.absPath(path) catch return false;
+    defer b.d.alloc.free(abs);
+    _ = installer.statPath(abs) catch return false;
+    return true;
+}
+
+test "REVIEW2 delete after a rename during install stays deleted" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    try renameWhileCompleting(b, p, "r1", "r1", "r2", false);
+    b.d.onTombstone(p, .{ .ver = .{ .origin = p.node_id, .seq = 5 }, .is_dir = false, .path = "r2" });
+    finishTestInstalls(b);
+    try testing.expect(!onDisk(b, "r2"));
+    try testing.expect(b.d.cs.lookup("r2").?.state == .deleted);
+}
+
+test "REVIEW2 second rename during install leaves only the last name" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    try renameWhileCompleting(b, p, "r1", "r1", "r2", false);
+    try p.noteRemoteMove(43, "r2", .{ .origin = p.node_id, .seq = 5 }, false, peer_mod.nowMs());
+    b.d.onMoveTo(p, .{ .ver = .{ .origin = p.node_id, .seq = 5 }, .is_dir = false, .cookie = 43, .path = "r3" });
+    finishTestInstalls(b);
+    try testing.expect(!onDisk(b, "r2"));
+}
+
+test "REVIEW2 new file in a renamed directory during a child install" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    try b.tmp.dir.makePath("tree/d");
+    b.d.upsertFromWire("d", .{ .origin = p.node_id, .seq = 1 }, true, 0o755, 0, 0, 0, [_]u8{0} ** 32);
+    try renameWhileCompleting(b, p, "d/f", "d", "d2", true);
+    const data = "added-after-rename";
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+    const v5 = contentset.Version{ .origin = p.node_id, .seq = 5 };
+    b.d.startFetch(p, "d2/new", v5, data.len, sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = v5, .offset = 0, .path = "d2/new", .data = data });
+    finishTestInstalls(b);
+    try testing.expect(onDisk(b, "d2/new"));
+    try testing.expect(onDisk(b, "d2/f"));
+    try testing.expect(!onDisk(b, "d"));
+}
+
+test "REVIEW2 late child install does not announce a recreated old directory" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    try b.tmp.dir.makePath("tree/d");
+    b.d.upsertFromWire("d", .{ .origin = p.node_id, .seq = 1 }, true, 0o755, 0, 0, 0, [_]u8{0} ** 32);
+    try renameWhileCompleting(b, p, "d/f", "d", "d2", true);
+
+    const job = b.d.comp.popJob() orelse return error.NoJob;
+    var recreated_ino: u64 = 0;
+    var recreated_gen: u64 = 0;
+    switch (job) {
+        .complete => |j| {
+            var jj = j;
+            try b.d.inst.finishComplete(&jj);
+            const d_abs = try b.d.inst.absPath("d");
+            defer b.d.alloc.free(d_abs);
+            const st = try installer.statPath(d_abs);
+            recreated_ino = @intCast(st.ino);
+            recreated_gen = @intCast(st.gen);
+            b.d.comp.pushResult(.{ .complete = .{ .job = jj, .err = null } });
+        },
+        else => return error.UnexpectedJob,
+    }
+    b.d.drainCompletions();
+    try testing.expect(!onDisk(b, "d"));
+    try testing.expect(b.d.jr.peekEcho("d") != null);
+
+    const root_st = try installer.statPath(b.cfg.replicated_path);
+    var ev = std.mem.zeroes(events.Event);
+    ev.seq = 1;
+    ev.fsid = b.d.tree_fsid;
+    ev.dir_fileid = @intCast(root_st.ino);
+    ev.fileid = recreated_ino;
+    ev.gen = recreated_gen;
+    ev.op = @intFromEnum(events.Op.create);
+    ev.flags = 1; // ISDIR
+    ev.abi = events.abi_version;
+    ev.name[0] = 'd';
+    b.d.onKernelEvent(&ev, peer_mod.nowMs());
+    try testing.expect(!b.d.jr.hasPending("d"));
+    try testing.expect(b.d.cs.lookup("d").?.state == .deleted);
 }

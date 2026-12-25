@@ -465,10 +465,19 @@ pairs. All ops idempotent. See docs/protocol.md.
   dropping. Single stalled fetches never trigger a full mesh RESYNC;
   retries happen without reconnect, grow to the 30 s cap across failed
   attempts of the same version, and watermark holds remain until the
-  fetch applies. Renames retarget queued/active/completing fetches and
-  leave the new path at the old content version until new bytes land.
-  New gauges: brfs_fetch_queued, brfs_fetch_active. Rig coverage:
-  tests/vm/t-slow-link.sh and tests/vm/t-fetch-throughput.sh.
+  fetch applies. Renames apply immediately for queued, active and
+  completing fetches; a late old-path worker install is superseded and
+  reverted, and recreated empty old directories are removed and
+  echo-suppressed. New gauges: brfs_fetch_queued, brfs_fetch_active. Rig
+  coverage: tests/vm/t-slow-link.sh and tests/vm/t-fetch-throughput.sh.
+  **Known issue (2026-12-25):** brfs-b guest FreeBSD 15.1 UFS soft updates
+  panicked twice with `panic: flush_newblk_dep: Bad newblk` during the
+  49,000-directory resync (stack: `kern_mkdirat`, `ffs_vput_pair`,
+  `ffs_syncvnode`, `softdep_sync_buf`; no `brfs.ko` frame). Stress load
+  (49,000 dirs + 1,000 files + four parallel 4KB writers with fsync,
+  brfsd stopped): 3 rounds with `brfs.ko` unloaded and 2 rounds with it
+  loaded, no panic in either, so not reproduced without brfsd;
+  `t-slow-link.sh` phase 4 keeps pre-created B directories as mitigation.
 - **Code-review backlog landings 2026-08-28** (gaps #7/#10/#11/#14/#15/
   #16/#17/#18/#19 + man pages + CI + metrics):
   - #18 staging free-space precondition: beginFetch refuses a fetch whose
