@@ -137,7 +137,7 @@ if [ "$transport" = mtls ]; then
 		cp /etc/resolv.conf /tmp/resolv.keep
 		doas local-unbound -c /tmp/rig-dns.conf
 		echo nameserver 127.0.0.1 | doas tee /etc/resolv.conf >/dev/null
-		cp /tmp/brfs.conf /tmp/brfs.conf.keep"
+		doas cp /tmp/brfs.conf /tmp/brfs.conf.keep"
 	CTL $A start
 	wait_for 20 is_linked $A b
 	link $A b | grep -q "trust=dane" || fail "P4 b is not DANE verified: $(link $A b)"
@@ -147,13 +147,13 @@ if [ "$transport" = mtls ]; then
 	R $A "grep 'peer c dropped' /tmp/brfsd.log | head -1"
 
 	# A CA that signed neither b nor c: the matching record is enough for b.
-	R $A "sh /tmp/brfs-conf-key.sh tls_ca '\"/tmp/brfs-hostile/wrong-ca.pem\"'"
+	R $A "doas sh /tmp/brfs-conf-key.sh tls_ca '\"/tmp/brfs-hostile/wrong-ca.pem\"'"
 	CTL $A start
 	wait_for 20 is_linked $A b
 	link $A b | grep -q "trust=dane" || fail "P4 DANE did not work without the CA"
 
 	R $A "doas pkill -F /tmp/rig-dns.pid; doas cp /tmp/resolv.keep /etc/resolv.conf
-		mv /tmp/brfs.conf.keep /tmp/brfs.conf
+		doas mv /tmp/brfs.conf.keep /tmp/brfs.conf
 		doas rm -f /tmp/rig-dns.conf /tmp/rig-dns.log /tmp/rig-dns.pid /tmp/resolv.keep"
 	CTL $A start
 	wait_for 20 is_linked $A c || fail "P4 c not back after removing the records"

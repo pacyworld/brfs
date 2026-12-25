@@ -42,11 +42,38 @@ sleep 3
 R $A "pgrep -x brfsd >/dev/null" || fail "brfsd died on SIGHUP"
 CTL $A "logcount SIGHUP: reloading config" | grep -q "^[1-9]" \
 	&& ok "reload logged" || { fail "no reload in log"; CTL $A log 10; }
-CTL $A "logcount rate_limit now 12345" | grep -q "^[1-9]" \
+CTL $A "logcount SIGHUP: rate_limit 0 -\> 12345" | grep -q "^[1-9]" \
 	&& ok "rate_limit change applied" || fail "rate_limit reload line missing"
 R $A "doas mv /tmp/brfs.conf.sighup-bak /tmp/brfs.conf"
 R $A "doas pkill -HUP -x brfsd"
 sleep 3
+
+links() { # links <peer>: ready connections of a to that peer
+	R $A "doas /tmp/brfsctl peers" | awk -F'\t' -v p="$1" '$1 == p && $2 == "ready"' | wc -l | tr -d ' '
+}
+
+if R $A "doas /tmp/brfsctl status" | grep -q "^transport: mtls"; then
+	CTL $A "logcount certificate /tmp/brfs-node.pem loaded" | grep -q "^[1-9]" \
+		&& ok "certificate reloaded" || fail "certificate not reloaded"
+	note "a broken certificate file keeps the running one"
+	R $A "cp /tmp/brfs-node.pem /tmp/node.keep; echo broken > /tmp/brfs-node.pem; doas pkill -HUP -x brfsd"
+	sleep 2
+	CTL $A "logcount keeping the running certificates" | grep -q "^[1-9]" \
+		&& [ "$(links b)" = 1 ] && ok "bad certificate refused, still connected" \
+		|| fail "bad certificate reload"
+	R $A "mv /tmp/node.keep /tmp/brfs-node.pem; doas pkill -HUP -x brfsd"
+	sleep 2
+fi
+
+note "remove and add a peer without a restart"
+R $A "doas cp /tmp/brfs.conf /tmp/brfs.conf.keep; doas sh /tmp/brfs-conf-key.sh peers '[ \"b:4590\" ]'; doas pkill -HUP -x brfsd"
+sleep 4
+[ "$(links c)" = 0 ] && [ "$(links b)" = 1 ] && ok "c removed, b unaffected" \
+	|| fail "peer removal: b=$(links b) c=$(links c)"
+R $A "doas mv /tmp/brfs.conf.keep /tmp/brfs.conf; doas pkill -HUP -x brfsd"
+i=0
+while [ "$(links c)" != 1 ] && [ $i -lt 40 ]; do sleep 1; i=$((i + 1)); done
+[ "$(links c)" = 1 ] && ok "c added again" || fail "c not back after adding it"
 
 note "replication still works after reloads"
 R $A "echo sighup > $TREE/sighup.txt"

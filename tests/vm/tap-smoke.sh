@@ -39,7 +39,7 @@ echo old > "$TREE/pre/existing/file.txt"
 kldload "$KMOD"
 
 cat > "$CONF" <<EOF
-name = "smoke"
+$(grep '^name ' /tmp/brfs.conf)
 replicated_path = "$TREE"
 state_dir = "/var/db/brfs"
 peers = ["nobody.invalid:4590"]
