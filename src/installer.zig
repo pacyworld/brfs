@@ -443,13 +443,8 @@ pub const Installer = struct {
                 job.quarantined = try self.quarantine(job.path);
         } else |_| {}
 
-        if (std.fs.path.dirname(job.path)) |dir| {
-            const abs = try std.fs.path.join(self.alloc, &.{ self.root, dir });
-            defer self.alloc.free(abs);
-            try std.fs.cwd().makePath(abs);
-        }
-
         // Mode + mtime policy: replicate mode bits and mtime (not uid/gid).
+        // The core owns parent directory creation before submitting the job.
         try posix.rename(spath, dest);
         applyMeta(dest, job.mode, job.mtime_sec, job.mtime_nsec);
         fsyncParentDir(dest);
@@ -619,6 +614,9 @@ test "fetch, chunk, install lands content atomically" {
 
     const data = "hello replicated world";
     const ann = announceOf(data, 1);
+    const parent = try std.fs.path.join(alloc, &.{ rig.root, "sub/dir" });
+    defer alloc.free(parent);
+    try std.fs.cwd().makePath(parent);
     try rig.inst.beginFetch("sub/dir/file.txt", ann, false);
     // Two chunks to exercise offset sequencing.
     try rig.inst.writeChunk("sub/dir/file.txt", ann.ver, 0, data[0..5]);
@@ -741,6 +739,11 @@ test "tombstone removes files and trees" {
 
     const data = "x";
     const ann = announceOf(data, 1);
+    for ([_][]const u8{ "d", "d2" }) |dir| {
+        const dir_abs = try std.fs.path.join(alloc, &.{ rig.root, dir });
+        defer alloc.free(dir_abs);
+        try std.fs.cwd().makePath(dir_abs);
+    }
     try rig.inst.beginFetch("d/f.txt", ann, false);
     try rig.inst.writeChunk("d/f.txt", ann.ver, 0, data);
     _ = try rig.inst.complete("d/f.txt");

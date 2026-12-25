@@ -3087,6 +3087,13 @@ pub const Daemon = struct {
                 .newer, .conflict_incoming_wins => {},
             }
         }
+        self.ensureInstallParent(m.path) catch |err| {
+            log(.warn, "install {s}: cannot create parent: {s}", .{ m.path, @errorName(err) });
+            self.inst.discardComplete(&job);
+            self.alloc.free(job.path);
+            self.failFetch(m.path, source_id, "install parent failed");
+            return;
+        };
         // Identity echo marker BEFORE the worker's rename: the resulting
         // kernel events (MOVE_TO + ATTRIB) must find it (rule 6), and the
         // fileid/gen swallow never re-hashes a big install on this loop.
@@ -3691,6 +3698,13 @@ pub const Daemon = struct {
                 .newer, .conflict_incoming_wins => {},
             }
         }
+        self.ensureInstallParent(path) catch |err| {
+            log(.warn, "install {s}: cannot create parent: {s}", .{ path, @errorName(err) });
+            self.inst.discardComplete(&job);
+            self.alloc.free(job.path);
+            self.failFetch(path, source_id, "install parent failed");
+            return;
+        };
         // Identity echo marker BEFORE the worker's rename: the resulting
         // kernel events (MOVE_TO + ATTRIB) must find it (rule 6), and the
         // fileid/gen swallow never re-hashes a big install on this loop.
@@ -3787,74 +3801,14 @@ pub const Daemon = struct {
 
     const nack_no_rdc: u16 = 3;
 
-    /// For a late install under an old directory that was renamed while the
-    /// child fetch was completing, find the live directory carrying the old
-    /// directory's inode identity.
-    fn renamedParentPath(self: *Daemon, old_path: []const u8) ?[]u8 {
-        const parent = std.fs.path.dirname(old_path) orelse return null;
-        if (parent.len == 0) return null;
-        const tomb = self.cs.lookup(parent) orelse return null;
-        if (tomb.state != .deleted or !tomb.is_dir or tomb.id.fileid == 0) return null;
-        const suffix = old_path[parent.len + 1 ..];
-        var it = self.cs.map.iterator();
-        while (it.next()) |e| {
-            const r = e.value_ptr;
-            if (r.state != .live or !r.is_dir) continue;
-            if (r.id.fsid == tomb.id.fsid and r.id.fileid == tomb.id.fileid)
-                return std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ e.key_ptr.*, suffix }) catch null;
-        }
-        return null;
-    }
-
-    /// Move a late child install to the renamed directory's new path only
-    /// when that path has no record yet and the pending fetch there expects
-    /// exactly this content.  The pending fetch stays in flight to verify it.
-    fn salvageRenamedChildInstall(self: *Daemon, res: *installer.CompleteResult, old_path: []const u8) bool {
-        if (res.job.quarantined != null) return false;
-        const new_path = self.renamedParentPath(old_path) orelse return false;
-        defer self.alloc.free(new_path);
-        if (self.cs.lookup(new_path) != null) return false;
-        const inc = self.incoming.get(new_path) orelse return false;
-        if (inc.size != res.job.size or !std.mem.eql(u8, &inc.sha256, &res.job.sha256)) return false;
-        const new_abs = self.inst.absPath(new_path) catch return false;
-        defer self.alloc.free(new_abs);
-        if (installer.statPath(new_abs)) |_| return false else |_| {}
-        const old_abs = self.inst.absPath(old_path) catch return false;
-        defer self.alloc.free(old_abs);
-        _ = installer.statPath(old_abs) catch return false;
-        self.jr.noteEcho(old_path, .move_from, [_]u8{0} ** 32, 0) catch {};
-        self.jr.noteEchoRename(new_path, res.job.size, res.job.fileid, res.job.gen) catch {};
-        posix.rename(old_abs, new_abs) catch {
-            self.jr.clearEcho(old_path);
-            self.jr.clearEcho(new_path);
-            return false;
-        };
-        self.cs.learnId(self.tree_fsid, res.job.fileid, res.job.gen, new_path) catch {};
-        log(.info, "late install {s} relocated to renamed path {s}", .{ old_path, new_path });
-        return true;
-    }
-
-    /// Remove empty ancestor directories recreated by a worker installing
-    /// to an old path whose directory was renamed away.  Only tombstoned
-    /// directories are removed; echo markers swallow the creation and
-    /// removal events so the stale path is never announced.
-    fn cleanupSupersededParents(self: *Daemon, path: []const u8) void {
-        var cur = path;
-        while (std.fs.path.dirname(cur)) |parent| {
-            if (parent.len == 0) break;
-            const rec = self.cs.lookup(parent) orelse break;
-            if (rec.state != .deleted or !rec.is_dir) break;
-            const abs = self.inst.absPath(parent) catch break;
-            defer self.alloc.free(abs);
-            const st = installer.statPath(abs) catch break;
-            if (!installer.isDir(st)) break;
-            const fileid: u64 = @intCast(st.ino);
-            const gen: u64 = @intCast(st.gen);
-            self.jr.noteEchoRename(parent, 0, fileid, gen) catch {};
-            self.cs.dropId(self.tree_fsid, fileid);
-            std.fs.cwd().deleteDir(abs) catch break;
-            cur = parent;
-        }
+    /// Create the install parent on the core before submitting.  The worker
+    /// only renames into an existing directory.
+    fn ensureInstallParent(self: *Daemon, path: []const u8) !void {
+        const dir = std.fs.path.dirname(path) orelse return;
+        if (dir.len == 0) return;
+        const abs = try self.inst.absPath(dir);
+        defer self.alloc.free(abs);
+        try std.fs.cwd().makePath(abs);
     }
 
     /// Completion worker -> core: an install finished (or failed).
@@ -3873,7 +3827,11 @@ pub const Daemon = struct {
             log(.warn, "install {s} failed: {s}", .{ path, @errorName(err) });
             self.cs.dropId(self.tree_fsid, res.job.fileid);
             self.jr.clearEcho(path);
-            self.cleanupSupersededParents(path);
+            // Restore only onto a live record; deleted paths keep the
+            // quarantined copy in conflicts.
+            if (self.cs.lookup(path)) |rec| {
+                if (rec.state == .live) self.restoreQuarantined(path, res.job.quarantined);
+            }
             self.retryCompletingFetch(path, res.job.ver, res.job.ack_peer, @errorName(err));
             return;
         }
@@ -3893,12 +3851,6 @@ pub const Daemon = struct {
                     log(.info, "install {s} v=({x},{d}) superseded mid-flight; reverting", .{
                         path, res.job.ver.origin, res.job.ver.seq,
                     });
-                    if (self.salvageRenamedChildInstall(res, path)) {
-                        self.cleanupSupersededParents(path);
-                        self.dropIncoming(path, res.job.ver);
-                        self.releaseWmHolds(path, rec.ver);
-                        return;
-                    }
                     // NO clearEcho / NO marker replacement: the install's
                     // identity marker (set pre-submit) covers our revert
                     // too — the MOVE_TO + ATTRIB of the landing AND the
@@ -3907,15 +3859,9 @@ pub const Daemon = struct {
                     // id-index mapping so the late nameless ATTRIB still
                     // resolves to the path and finds the marker.
                     self.inst.tombstone(path, false) catch {};
-                    // Restore the divergent copy the worker quarantined:
-                    // it is the winning version's content.  Without the
-                    // restore the winner's record stays live with no file
-                    // on disk and the next rescan tombstones it mesh-wide
-                    // (T5 cascade).  No echo marker for the restore: the
-                    // journal's unchanged-check absorbs it (or it is a
-                    // genuinely newer local edit, which MUST announce).
-                    self.restoreQuarantined(path, res.job.quarantined);
-                    self.cleanupSupersededParents(path);
+                    // Restore the divergent copy only when the winning
+                    // record is live; a deleted path keeps it in conflicts.
+                    if (rec.state == .live) self.restoreQuarantined(path, res.job.quarantined);
                     self.dropIncoming(path, res.job.ver);
                     self.releaseWmHolds(path, rec.ver);
                     return;
@@ -7501,6 +7447,11 @@ test "REVIEW2 new file in a renamed directory during a child install" {
     try b.tmp.dir.makePath("tree/d");
     b.d.upsertFromWire("d", .{ .origin = p.node_id, .seq = 1 }, true, 0o755, 0, 0, 0, [_]u8{0} ** 32);
     try renameWhileCompleting(b, p, "d/f", "d", "d2", true);
+    const renamed = "new-content";
+    var rsha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(renamed, &rsha, .{});
+    const v4 = contentset.Version{ .origin = p.node_id, .seq = 4 };
+    b.d.onFetchData(p, .{ .ver = v4, .offset = 0, .path = "d2/f", .data = renamed });
     const data = "added-after-rename";
     var sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
@@ -7513,7 +7464,100 @@ test "REVIEW2 new file in a renamed directory during a child install" {
     try testing.expect(!onDisk(b, "d"));
 }
 
-test "REVIEW2 late child install does not announce a recreated old directory" {
+const Review3Pending = struct { job: installer.CompleteJob };
+
+// Installs new content over an existing `path` on disk, with the worker's
+// result not yet delivered to the core.
+fn review3InstallOnDisk(b: anytype, p: *Peer, path: []const u8) !Review3Pending {
+    const data = "new-content";
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+    const v3 = contentset.Version{ .origin = p.node_id, .seq = 3 };
+    b.d.startFetch(p, path, v3, data.len, sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = v3, .offset = 0, .path = path, .data = data });
+    const popped = b.d.comp.popJob() orelse return error.NoJob;
+    switch (popped) {
+        .complete => |j| {
+            var jj = j;
+            try b.d.inst.finishComplete(&jj);
+            return .{ .job = jj };
+        },
+        else => return error.UnexpectedJob,
+    }
+}
+
+fn review3Deliver(b: anytype, r: Review3Pending) void {
+    b.d.comp.pushResult(.{ .complete = .{ .job = r.job, .err = null } });
+    b.d.drainCompletions();
+}
+
+const review3_old_data = "old-content-longer";
+
+fn review3SeedOld(b: anytype, p: *Peer, path: []const u8) !void {
+    const old = review3_old_data;
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(old, &sha, .{});
+    var buf: [128]u8 = undefined;
+    try b.tmp.dir.writeFile(.{ .sub_path = try std.fmt.bufPrint(&buf, "tree/{s}", .{path}), .data = old });
+    b.d.upsertFromWire(path, .{ .origin = p.node_id, .seq = 2 }, false, 0o644, old.len, 0, 0, sha);
+}
+
+fn review3OnDisk(b: anytype, path: []const u8) bool {
+    const abs = b.d.inst.absPath(path) catch return false;
+    defer b.d.alloc.free(abs);
+    _ = installer.statPath(abs) catch return false;
+    return true;
+}
+
+fn review3ConflictsHave(b: anytype, want: []const u8) bool {
+    var dir = std.fs.cwd().openDir(b.d.inst.conflicts, .{ .iterate = true }) catch return false;
+    defer dir.close();
+    var it = dir.iterate();
+    while (it.next() catch null) |ent| {
+        if (ent.kind != .file) continue;
+        var buf: [256]u8 = undefined;
+        const got = dir.readFile(ent.name, &buf) catch continue;
+        if (std.mem.eql(u8, got, want)) return true;
+    }
+    return false;
+}
+
+test "REVIEW3 rename after the worker landed the file does not bring back the old name" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    try review3SeedOld(b, p, "r1");
+    const r = try review3InstallOnDisk(b, p, "r1");
+    try p.noteRemoteMove(42, "r1", .{ .origin = p.node_id, .seq = 4 }, false, peer_mod.nowMs());
+    b.d.onMoveTo(p, .{ .ver = .{ .origin = p.node_id, .seq = 4 }, .is_dir = false, .cookie = 42, .path = "r2" });
+    review3Deliver(b, r);
+    try testing.expect(b.d.cs.lookup("r1").?.state == .deleted);
+    try testing.expect(!review3OnDisk(b, "r1"));
+    try testing.expect(review3ConflictsHave(b, review3_old_data));
+}
+
+test "REVIEW3 delete after the worker landed the file does not bring it back" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    try review3SeedOld(b, p, "r1");
+    const r = try review3InstallOnDisk(b, p, "r1");
+    b.d.onTombstone(p, .{ .ver = .{ .origin = p.node_id, .seq = 4 }, .is_dir = false, .path = "r1" });
+    review3Deliver(b, r);
+    try testing.expect(b.d.cs.lookup("r1").?.state == .deleted);
+    try testing.expect(!review3OnDisk(b, "r1"));
+    try testing.expect(review3ConflictsHave(b, review3_old_data));
+}
+
+test "REVIEW3 child install fails when its directory was renamed away" {
     var pki = try testpki.Dir.init(testing.allocator);
     defer pki.deinit();
     const a, const b = try linkedPair(&pki);
@@ -7523,40 +7567,117 @@ test "REVIEW2 late child install does not announce a recreated old directory" {
     const p = readyPeerOf(b);
     try b.tmp.dir.makePath("tree/d");
     b.d.upsertFromWire("d", .{ .origin = p.node_id, .seq = 1 }, true, 0o755, 0, 0, 0, [_]u8{0} ** 32);
-    try renameWhileCompleting(b, p, "d/f", "d", "d2", true);
-
-    const job = b.d.comp.popJob() orelse return error.NoJob;
-    var recreated_ino: u64 = 0;
-    var recreated_gen: u64 = 0;
-    switch (job) {
-        .complete => |j| {
-            var jj = j;
-            try b.d.inst.finishComplete(&jj);
-            const d_abs = try b.d.inst.absPath("d");
-            defer b.d.alloc.free(d_abs);
-            const st = try installer.statPath(d_abs);
-            recreated_ino = @intCast(st.ino);
-            recreated_gen = @intCast(st.gen);
-            b.d.comp.pushResult(.{ .complete = .{ .job = jj, .err = null } });
-        },
+    const data = "new-content";
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+    const v3 = contentset.Version{ .origin = p.node_id, .seq = 3 };
+    b.d.startFetch(p, "d/f", v3, data.len, sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = v3, .offset = 0, .path = "d/f", .data = data });
+    try p.noteRemoteMove(42, "d", .{ .origin = p.node_id, .seq = 4 }, true, peer_mod.nowMs());
+    b.d.onMoveTo(p, .{ .ver = .{ .origin = p.node_id, .seq = 4 }, .is_dir = true, .cookie = 42, .path = "d2" });
+    const popped = b.d.comp.popJob() orelse return error.NoJob;
+    var job = switch (popped) {
+        .complete => |j| j,
         else => return error.UnexpectedJob,
-    }
+    };
+    var fin_err: ?anyerror = null;
+    if (b.d.inst.finishComplete(&job)) |_| {} else |e| fin_err = e;
+    // The worker does not create the renamed-away parent; the rename fails.
+    try testing.expect(fin_err != null);
+    b.d.comp.pushResult(.{ .complete = .{ .job = job, .err = fin_err } });
     b.d.drainCompletions();
-    try testing.expect(!onDisk(b, "d"));
-    try testing.expect(b.d.jr.peekEcho("d") != null);
-
-    const root_st = try installer.statPath(b.cfg.replicated_path);
-    var ev = std.mem.zeroes(events.Event);
-    ev.seq = 1;
-    ev.fsid = b.d.tree_fsid;
-    ev.dir_fileid = @intCast(root_st.ino);
-    ev.fileid = recreated_ino;
-    ev.gen = recreated_gen;
-    ev.op = @intFromEnum(events.Op.create);
-    ev.flags = 1; // ISDIR
-    ev.abi = events.abi_version;
-    ev.name[0] = 'd';
-    b.d.onKernelEvent(&ev, peer_mod.nowMs());
-    try testing.expect(!b.d.jr.hasPending("d"));
     try testing.expect(b.d.cs.lookup("d").?.state == .deleted);
+    try testing.expect(!review3OnDisk(b, "d"));
+}
+
+test "REVIEW3 failed worker install removes staging and keeps quarantined copy" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const old = review3_old_data;
+    var old_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(old, &old_sha, .{});
+    try b.tmp.dir.writeFile(.{ .sub_path = "tree/r1", .data = old });
+    b.d.upsertFromWire("r1", .{ .origin = p.node_id, .seq = 2 }, false, 0o644, old.len, 0, 0, old_sha);
+    const data = "new-content";
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+    const v3 = contentset.Version{ .origin = p.node_id, .seq = 3 };
+    b.d.startFetch(p, "r1", v3, data.len, sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = v3, .offset = 0, .path = "r1", .data = data });
+    const popped = b.d.comp.popJob() orelse return error.NoJob;
+    var job = switch (popped) {
+        .complete => |j| j,
+        else => return error.UnexpectedJob,
+    };
+    var scratch: [4096]u8 = undefined;
+    const spath = try b.d.inst.stagingPath(&scratch, job.path, job.ver);
+    std.fs.cwd().deleteFile(spath) catch {};
+    var fin_err: ?anyerror = null;
+    if (b.d.inst.finishComplete(&job)) |_| {} else |e| fin_err = e;
+    try testing.expect(fin_err != null);
+    try testing.expect(job.quarantined != null);
+    try testing.expectError(error.FileNotFound, installer.statPath(spath));
+    b.d.comp.pushResult(.{ .complete = .{ .job = job, .err = fin_err } });
+    b.d.drainCompletions();
+    const r1_abs = try b.d.inst.absPath("r1");
+    defer b.d.alloc.free(r1_abs);
+    const got = try std.fs.cwd().readFileAlloc(testing.allocator, r1_abs, 1 << 20);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(old, got);
+    try testing.expect(!review3ConflictsHave(b, old));
+}
+
+test "REVIEW3 missing parent retries and parent without a record installs" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const data = "new-content";
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+    const v3 = contentset.Version{ .origin = p.node_id, .seq = 3 };
+
+    // Parent has no record yet, but the core creates it before submitting.
+    b.d.startFetch(p, "newdir/f", v3, data.len, sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = v3, .offset = 0, .path = "newdir/f", .data = data });
+    finishTestInstalls(b);
+    try testing.expect(review3OnDisk(b, "newdir/f"));
+    try testing.expect(b.d.cs.lookup("newdir") == null);
+
+    // Worker does not create directories: if the parent vanishes before the
+    // worker runs, the install fails, staging is removed, and the wanted
+    // fetch retries until it installs.
+    b.d.startFetch(p, "d/f", v3, data.len, sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = v3, .offset = 0, .path = "d/f", .data = data });
+    const popped = b.d.comp.popJob() orelse return error.NoJob;
+    var job = switch (popped) {
+        .complete => |j| j,
+        else => return error.UnexpectedJob,
+    };
+    var scratch: [4096]u8 = undefined;
+    const spath = try b.d.inst.stagingPath(&scratch, job.path, job.ver);
+    try b.tmp.dir.deleteDir("tree/d");
+    var fin_err: ?anyerror = null;
+    if (b.d.inst.finishComplete(&job)) |_| {} else |e| fin_err = e;
+    try testing.expect(fin_err != null);
+    try testing.expectError(error.FileNotFound, installer.statPath(spath));
+    b.d.comp.pushResult(.{ .complete = .{ .job = job, .err = fin_err } });
+    b.d.drainCompletions();
+    const inc = b.d.incoming.getPtr("d/f") orelse return error.MissingRetry;
+    try testing.expect(inc.retry_index != none_u32);
+    const at = inc.retry_at_ms;
+    b.d.processRetries(at);
+    try testing.expect(b.d.incoming.getPtr("d/f").?.active);
+    b.d.onFetchData(p, .{ .ver = v3, .offset = 0, .path = "d/f", .data = data });
+    finishTestInstalls(b);
+    try testing.expect(review3OnDisk(b, "d/f"));
+    try testing.expect(b.d.cs.lookup("d/f").?.state == .live);
 }

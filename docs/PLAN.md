@@ -466,14 +466,21 @@ pairs. All ops idempotent. See docs/protocol.md.
   retries happen without reconnect, grow to the 30 s cap across failed
   attempts of the same version, and watermark holds remain until the
   fetch applies. Renames apply immediately for queued, active and
-  completing fetches; a late old-path worker install is superseded and
-  reverted, and recreated empty old directories are removed and
-  echo-suppressed. New gauges: brfs_fetch_queued, brfs_fetch_active. Rig
-  coverage: tests/vm/t-slow-link.sh and tests/vm/t-fetch-throughput.sh.
+  completing fetches; the core ensures the install parent exists before
+  submitting and the worker only renames into it, so a late old-path
+  result is superseded and reverted, or fails and retries if still
+  wanted. Quarantined content is restored only onto a live record and
+  otherwise stays in conflicts. New gauges: brfs_fetch_queued,
+  brfs_fetch_active. Rig coverage: tests/vm/t-slow-link.sh and
+  tests/vm/t-fetch-throughput.sh.
   **Known issue (2026-12-25):** brfs-b guest FreeBSD 15.1 UFS soft updates
   panicked twice with `panic: flush_newblk_dep: Bad newblk` during the
   49,000-directory resync (stack: `kern_mkdirat`, `ffs_vput_pair`,
-  `ffs_syncvnode`, `softdep_sync_buf`; no `brfs.ko` frame). Stress load
+  `ffs_syncvnode`, `softdep_sync_buf`; no `brfs.ko` frame). Phase 4 was
+  invoked 8 times without pre-created B directories: 2 early runs with
+  50,000 flat files, 5 runs with 49,000 directories + 1,000 files, and
+  1 run with 1,000 directories + 49,000 files. B panicked in 2 of the 8,
+  both 49,000-directory runs. Stress load
   (49,000 dirs + 1,000 files + four parallel 4KB writers with fsync,
   brfsd stopped): 3 rounds with `brfs.ko` unloaded and 2 rounds with it
   loaded, no panic in either, so not reproduced without brfsd;

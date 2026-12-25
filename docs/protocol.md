@@ -116,10 +116,14 @@ receiver side only — retargets in-flight child installs and re-fetches
 bytes that never landed. Renames apply immediately, even while a child
 install is completing: the new path keeps a placeholder old-version
 record until the retargeted fetch lands at the rename version, and the
-old path is tombstoned. The worker's late result at the old path is
-superseded and reverted; empty old directories it recreated are removed
-and their events echo-suppressed. A watermark hold follows the rename
-and is released only after the new fetch installs. Because the sender's
+old path is tombstoned. The core creates the install parent before
+submitting the job and the worker only renames into an existing
+directory; a late install under a renamed or deleted parent fails its
+rename and is retried only if still wanted. A late result at an old path
+is superseded and reverted, restoring quarantined content only onto a
+live record; otherwise the content stays in conflicts. A watermark
+hold follows the rename and is released only after the new fetch
+installs. Because the sender's
 translation is itself journaled, diff streams carry the child rows: an
 offline joiner fetches `new/child`, never a NACK'd `old/child`.
 
@@ -362,8 +366,11 @@ without reconnect. Renames apply at once for queued, active and
 completing fetches: the new path gets a placeholder old-version record,
 the watermark hold moves, and the content is fetched again under the new
 name at the rename version. A completing worker result at the old path
-is superseded and reverted, and any old directory it recreated is removed
-and echo-suppressed so it is never announced. The new path is not
+is superseded and reverted; quarantined content is restored only when
+the record there is live and otherwise stays in conflicts. The worker
+does not create directories: the core ensures the parent exists before
+submitting, so a late install whose parent was renamed or deleted fails
+and is retried if still wanted. The new path is not
 recorded at the rename version while its bytes are still the old
 content. A failed activation after leaving the queue
 arms a retry instead of losing the fetch. `brfs_fetch_queued` and
