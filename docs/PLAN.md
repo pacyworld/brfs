@@ -369,6 +369,8 @@ pairs. All ops idempotent. See docs/protocol.md.
   Unit tests: claim-table semantics (rise/regress/quorum/jseq0), record
   stamping + horizon consult, legacy-value decode + mixed-vintage journal
   streaming, codec roundtrips.  Rig test: tests/vm/t-ackhorizon.sh.
+  Resync watermark hold: tests/vm/t-resync-kill.sh covers kill -9 with
+  pending RESYNC fetches for both a full pull and a journal diff.
   **CI-backlog fixes 2026-09-10**: the libcrypto atexit test-binary
   crash was an LMDB cursor-closed-after-txn-commit UAF in journalGc
   (latent on the daemon's hourly journal GC, caught by UBSan under
