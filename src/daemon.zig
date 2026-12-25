@@ -2150,6 +2150,10 @@ pub const Daemon = struct {
     }
 
     fn startFetch(self: *Daemon, p: *Peer, path: []const u8, ver: Version, size: u64, sha: [32]u8, mode: u16, mtime_sec: i64, mtime_nsec: u32) void {
+        self.startFetchHold(p, path, ver, size, sha, mode, mtime_sec, mtime_nsec, 0);
+    }
+
+    fn startFetchHold(self: *Daemon, p: *Peer, path: []const u8, ver: Version, size: u64, sha: [32]u8, mode: u16, mtime_sec: i64, mtime_nsec: u32, hold_seq: u64) void {
         var meta = Incoming{ .ver = ver, .size = size, .sha256 = sha, .mode = mode, .mtime_sec = mtime_sec, .mtime_nsec = mtime_nsec, .deadline_ms = peer_mod.nowMs() + fetch_timeout_ms };
         // Gap #10: the announce/resync source is always the FIRST choice.
         meta.markTried(p.node_id);
@@ -2157,6 +2161,11 @@ pub const Daemon = struct {
         if (!gop.found_existing)
             gop.key_ptr.* = self.alloc.dupe(u8, path) catch return;
         gop.value_ptr.* = meta;
+        if (p.state == .ready) {
+            p.addWmHold(path, hold_seq, ver) catch |err| {
+                log(.err, "cannot hold watermark for {s}: {s}", .{ path, @errorName(err) });
+            };
+        }
 
         // A fetch already in flight for this path is stale by definition
         // (this announce carries the version we actually want now).
@@ -2356,6 +2365,7 @@ pub const Daemon = struct {
                     self.inst.discardComplete(&job);
                     self.alloc.free(job.path);
                     self.dropIncoming(m.path, m.ver);
+                    self.releaseWmHolds(m.path, rec.ver);
                     return;
                 },
                 .newer, .conflict_incoming_wins => {},
@@ -2853,6 +2863,7 @@ pub const Daemon = struct {
                     self.inst.discardComplete(&job);
                     self.alloc.free(job.path);
                     self.dropIncoming(path, meta.ver);
+                    self.releaseWmHolds(path, rec.ver);
                     return;
                 },
                 .newer, .conflict_incoming_wins => {},
@@ -2949,6 +2960,7 @@ pub const Daemon = struct {
                     // Idempotent duplicate; already recorded.
                     self.jr.clearEcho(path);
                     self.dropIncoming(path, res.job.ver);
+                    self.releaseWmHolds(path, rec.ver);
                     return;
                 },
                 .older, .conflict_stored_wins => {
@@ -2972,6 +2984,7 @@ pub const Daemon = struct {
                     // genuinely newer local edit, which MUST announce).
                     self.restoreQuarantined(path, res.job.quarantined);
                     self.dropIncoming(path, res.job.ver);
+                    self.releaseWmHolds(path, rec.ver);
                     return;
                 },
                 .newer, .conflict_incoming_wins => {},
@@ -3088,6 +3101,7 @@ pub const Daemon = struct {
         var rec = contentset.Record{ .ver = m.ver, .is_dir = m.is_dir, .state = .deleted };
         if (self.cs.lookup(m.path)) |old| rec.id = old.id;
         self.cs.upsert(m.path, rec) catch {};
+        self.releaseWmHolds(m.path, m.ver);
         // Tombstone the subtree records too (same version — the sender's
         // per-file tombstones relate as same/older and no-op).
         if (m.is_dir) self.tombstoneSubtree(m.path, m.ver);
@@ -3184,6 +3198,7 @@ pub const Daemon = struct {
                     if (self.incoming.fetchRemove(d.p)) |kv| self.freeIncoming(kv);
                 }
             }
+            self.releaseWmHolds(d.p, ver);
             self.startFetch(peer, newp, ver, d.rec.size, d.rec.sha256, d.rec.mode, d.rec.mtime_sec, d.rec.mtime_nsec);
         }
     }
@@ -3247,11 +3262,13 @@ pub const Daemon = struct {
             dst.mtime_nsec = @intCast(@max(st.mtim.nsec, 0));
         } else |_| {}
         self.cs.upsert(m.path, dst) catch {};
+        self.releaseWmHolds(m.path, m.ver);
         // from_rec is now potentially dangling — use dst (stack copy).
         var tomb = dst;
         tomb.state = .deleted;
         tomb.ver = m.ver;
         self.cs.upsert(mv.path, tomb) catch {};
+        self.releaseWmHolds(mv.path, m.ver);
         // Descendant records move with the dir (in-flight child installs
         // retarget to the new path; missing content re-fetches there).
         if (m.is_dir) self.renameSubtreeRecords(p, mv.path, m.path, m.ver);
@@ -3298,10 +3315,57 @@ pub const Daemon = struct {
                 }
             } else |_| {}
         } else |_| {}
-        self.cs.upsert(path, rec) catch {};
+        self.cs.upsert(path, rec) catch return;
+        self.releaseWmHolds(path, ver);
     }
 
     // ---- resync ----
+
+    /// Publish the safe journal watermark for a peer and echo it as our
+    /// ack claim.  A watermark never moves past an unfinished fetch: known
+    /// entry seqs cap it below the earliest hold, and an unknown-seq hold
+    /// (announce outside RESYNC, full-pull entry) freezes it at the
+    /// persisted value until that fetch resolves.
+    fn publishWm(self: *Daemon, p: *Peer, force: bool) void {
+        if (p.state != .ready or p.wm_no_seq_holds > 0) return;
+        const persisted = self.cs.journalWm(p.node_id);
+        var safe = p.wm_candidate;
+        var blocking = false;
+        if (p.minWmHoldSeq()) |min_seq| {
+            if (min_seq <= p.wm_candidate) {
+                blocking = true;
+                safe = @min(safe, min_seq - 1);
+            }
+        }
+        if (safe <= persisted) return;
+        if (!force and blocking and safe - persisted < wm_persist_every) return;
+        self.cs.setJournalWm(p.node_id, safe) catch |err| {
+            log(.err, "cannot persist journal watermark for {s}: {s}", .{ p.name(), @errorName(err) });
+            return;
+        };
+        self.pushTo(p, .{ .wm_echo = .{ .journal_wm = safe } });
+        log(.info, "journal watermark for {s} settled at seq {d}", .{ p.name(), safe });
+    }
+
+    /// Release holds superseded by an applied record (installed, adopted,
+    /// tombstoned or renamed) and advance the affected peers' watermarks.
+    fn releaseWmHolds(self: *Daemon, path: []const u8, ver: Version) void {
+        var i: usize = 0;
+        while (i < self.peers.items.len) {
+            const q = self.peers.items[i];
+            if (q.state == .ready) {
+                if (q.wm_holds.get(path)) |h| {
+                    switch (contentset.relate(ver, h.ver)) {
+                        .same, .newer, .conflict_incoming_wins => {
+                            if (q.removeWmHold(path)) self.publishWm(q, false);
+                        },
+                        .older, .conflict_stored_wins => {},
+                    }
+                }
+            }
+            if (i < self.peers.items.len and self.peers.items[i] == q) i += 1;
+        }
+    }
 
     /// RESYNC_REQ with the routine watermark-diff hint (full=false) or as
     /// an explicit FULL pull (full=true).  Recovery paths (stall re-drive,
@@ -3317,8 +3381,8 @@ pub const Daemon = struct {
         // at the cut.  The value doubles as our ack-horizon claim TO that
         // peer (D35).  entryAction idempotently ignores anything replayed.
         var rr = protocol.ResyncReq{ .journal_wm = 0 };
-        p.rs_jseq = 0; // a fresh stream restarts the in-flight high-water
-        if (!full) rr.journal_wm = self.cs.journalWm(p.node_id);
+        p.wm_candidate = self.cs.journalWm(p.node_id);
+        if (!full) rr.journal_wm = p.wm_candidate;
         self.pushTo(p, .{ .resync_req = rr });
     }
 
@@ -3455,24 +3519,19 @@ pub const Daemon = struct {
     fn onResyncEntry(self: *Daemon, p: *Peer, m: protocol.ResyncEntry) void {
         if (p.state != .ready) return;
         if (!self.csGate()) return;
-        // Phase 3b: journal-sourced entries advance the in-flight
-        // high-water for this peer; persisted lazily (folded into the
-        // regular checkpoint batch — no fsync per entry).
-        if (m.jseq > 0 and m.jseq > p.rs_jseq) {
-            p.rs_jseq = m.jseq;
-            if (p.rs_jseq % wm_persist_every == 0) {
-                self.cs.setJournalWm(p.node_id, p.rs_jseq) catch {};
-                // D35: ack-horizon claims ride the persist points.
-                self.pushTo(p, .{ .wm_echo = .{ .journal_wm = p.rs_jseq } });
-            }
-        }
+        // Highest contiguous journal seq seen in this stream (full-pull
+        // entries carry jseq 0 and only advance it at DONE).
+        if (m.jseq > p.wm_candidate) p.wm_candidate = m.jseq;
         switch (resync.entryAction(&self.cs, m)) {
-            .ignore => {},
+            .ignore => {
+                if (self.cs.lookup(m.path)) |rec| self.releaseWmHolds(m.path, rec.ver);
+            },
             .tombstone => {
                 self.inst.tombstone(m.path, m.is_dir) catch {};
                 var rec = contentset.Record{ .ver = m.ver, .is_dir = m.is_dir, .state = .deleted };
                 if (self.cs.lookup(m.path)) |old| rec.id = old.id;
-                self.cs.upsert(m.path, rec) catch {};
+                self.cs.upsert(m.path, rec) catch return;
+                self.releaseWmHolds(m.path, m.ver);
             },
             .adopt => {
                 self.upsertFromWire(m.path, m.ver, m.is_dir, m.mode, m.size, m.mtime_sec, m.mtime_nsec, m.sha256);
@@ -3483,40 +3542,40 @@ pub const Daemon = struct {
                 // a multi-peer RESYNC — without this, C's pull from A and B
                 // double-fetched and the two completion jobs shared one
                 // staging path: the second rename found it gone).
+                var have_fetch = false;
                 if (self.incoming.get(m.path)) |inc| {
                     switch (contentset.relate(m.ver, inc.ver)) {
-                        .same, .older, .conflict_stored_wins => return,
+                        .same => {
+                            have_fetch = true;
+                            p.addWmHold(m.path, m.jseq, m.ver) catch |err| {
+                                log(.err, "cannot hold watermark for {s}: {s}", .{ m.path, @errorName(err) });
+                            };
+                        },
+                        .older, .conflict_stored_wins => have_fetch = true,
                         else => {},
                     }
                 }
-                if (m.is_dir) {
-                    const abs = self.inst.absPath(m.path) catch return;
-                    defer self.alloc.free(abs);
-                    std.fs.cwd().makePath(abs) catch {};
-                    self.upsertFromWire(m.path, m.ver, true, m.mode, 0, m.mtime_sec, m.mtime_nsec, m.sha256);
-                } else {
-                    self.startFetch(p, m.path, m.ver, m.size, m.sha256, m.mode, m.mtime_sec, m.mtime_nsec);
+                if (!have_fetch) {
+                    if (m.is_dir) {
+                        const abs = self.inst.absPath(m.path) catch return;
+                        defer self.alloc.free(abs);
+                        std.fs.cwd().makePath(abs) catch {};
+                        self.upsertFromWire(m.path, m.ver, true, m.mode, 0, m.mtime_sec, m.mtime_nsec, m.sha256);
+                    } else {
+                        self.startFetchHold(p, m.path, m.ver, m.size, m.sha256, m.mode, m.mtime_sec, m.mtime_nsec, m.jseq);
+                    }
                 }
             },
         }
+        if (m.jseq > 0 and p.wm_candidate >= self.cs.journalWm(p.node_id) + wm_persist_every)
+            self.publishWm(p, false);
     }
 
     fn onResyncDone(self: *Daemon, p: *Peer, done: protocol.ResyncDone) void {
         if (p.state != .ready) return;
-        // The DONE ends a complete ordered stream: everything up to the
-        // sender's head was received-and-applied (or idempotently
-        // skipped).  Settle the peer watermark at the final point — this
-        // is the value the next RESYNC_REQ will advertise.
-        const settled = @max(p.rs_jseq, done.journal_head);
-        p.rs_jseq = 0;
+        if (done.journal_head > p.wm_candidate) p.wm_candidate = done.journal_head;
         log(.info, "RESYNC from {s} complete: {d} entries", .{ p.name(), done.count });
-        if (settled > self.cs.journalWm(p.node_id)) {
-            self.cs.setJournalWm(p.node_id, settled) catch {};
-            log(.info, "journal watermark for {s} settled at seq {d}", .{ p.name(), settled });
-            // D35: tell the server its journal is settled here through
-            // `settled` (its tombstone-GC ack evidence).
-            self.pushTo(p, .{ .wm_echo = .{ .journal_wm = settled } });
-        }
+        self.publishWm(p, true);
         // Local-only files enter the mesh now, as fresh local content.
         if (!self.cs.joined) self.joinMesh();
     }
@@ -4628,4 +4687,134 @@ test "incoming tried-list dedups and bounds source fallbacks" {
     // Bounded: never grows past max_peers.
     for (0..config.max_peers + 4) |i| inc.markTried(i + 1);
     try t.expectEqual(@as(u8, config.max_peers), inc.tried_n);
+}
+
+test "resync done holds the watermark behind a pending fetch" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    try b.d.cs.setJoined();
+
+    const p = for (b.d.peers.items) |q| {
+        if (q.state == .ready) break q;
+    } else unreachable;
+    const sender = p.node_id;
+    try testing.expect(sender != 0);
+
+    const entry = protocol.ResyncEntry{
+        .ver = .{ .origin = sender, .seq = 1 },
+        .is_dir = false,
+        .state = .live,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "held.txt",
+        .sha256 = [_]u8{0xaa} ** 32,
+        .jseq = 7,
+    };
+    b.d.onResyncEntry(p, entry);
+    try testing.expect(b.d.incoming.contains("held.txt"));
+    b.d.onResyncDone(p, .{ .count = 1, .journal_head = 7 });
+
+    // The entry's fetch has not finished, so the persisted watermark must
+    // stay behind seq 7 (a diff from it must replay the entry after a crash).
+    try testing.expect(b.d.cs.journalWm(sender) < 7);
+    try testing.expectEqual(@as(u64, 6), b.d.cs.journalWm(sender));
+
+    // Completing the fetch releases the hold and advances the watermark.
+    b.d.upsertFromWire("held.txt", entry.ver, false, entry.mode, entry.size, 0, 0, entry.sha256);
+    try testing.expectEqual(@as(u64, 7), b.d.cs.journalWm(sender));
+}
+
+test "full-pull entry without a journal seq holds the watermark until its fetch finishes" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    try b.d.cs.setJoined();
+
+    const p = for (b.d.peers.items) |q| {
+        if (q.state == .ready) break q;
+    } else unreachable;
+    const sender = p.node_id;
+    const entry = protocol.ResyncEntry{
+        .ver = .{ .origin = sender, .seq = 3 },
+        .is_dir = false,
+        .state = .live,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "full.txt",
+        .sha256 = [_]u8{0xbb} ** 32,
+        .jseq = 0,
+    };
+    b.d.onResyncEntry(p, entry);
+    try testing.expect(b.d.incoming.contains("full.txt"));
+    b.d.onResyncDone(p, .{ .count = 1, .journal_head = 9 });
+    try testing.expectEqual(@as(u64, 0), b.d.cs.journalWm(sender));
+
+    b.d.upsertFromWire("full.txt", entry.ver, false, entry.mode, entry.size, 0, 0, entry.sha256);
+    try testing.expectEqual(@as(u64, 9), b.d.cs.journalWm(sender));
+}
+
+test "announce hold upgrades to the journal seq and a given-up fetch keeps it" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    try b.d.cs.setJoined();
+
+    const p = for (b.d.peers.items) |q| {
+        if (q.state == .ready) break q;
+    } else unreachable;
+    const sender = p.node_id;
+    const ver = contentset.Version{ .origin = sender, .seq = 1 };
+    const sha = [_]u8{0xcc} ** 32;
+    b.d.onAnnounce(p, .{
+        .ver = ver,
+        .is_dir = false,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "ann.txt",
+        .sha256 = sha,
+    });
+    try testing.expect(b.d.incoming.contains("ann.txt"));
+
+    const entry = protocol.ResyncEntry{
+        .ver = ver,
+        .is_dir = false,
+        .state = .live,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "ann.txt",
+        .sha256 = sha,
+        .jseq = 5,
+    };
+    b.d.onResyncEntry(p, entry);
+    b.d.onResyncDone(p, .{ .count = 1, .journal_head = 5 });
+    try testing.expectEqual(@as(u64, 4), b.d.cs.journalWm(sender));
+
+    // Giving up the fetch leaves the hold in place.
+    b.d.abortIncoming("ann.txt");
+    try testing.expect(!b.d.incoming.contains("ann.txt"));
+    try testing.expectEqual(@as(u64, 4), b.d.cs.journalWm(sender));
+
+    // A winning tombstone supersedes the hold and lets the watermark pass.
+    const tomb = protocol.Tombstone{
+        .ver = .{ .origin = sender, .seq = 2 },
+        .is_dir = false,
+        .path = "ann.txt",
+    };
+    b.d.onTombstone(p, tomb);
+    try testing.expectEqual(@as(u64, 5), b.d.cs.journalWm(sender));
 }

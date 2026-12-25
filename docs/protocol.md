@@ -123,10 +123,16 @@ the stream is applied in wire order, so the requester's persisted
 watermark NEVER wraps around unapplied entries.  A conn drop mid-stream
 truncates, the in-flight high-water dies with the conn, and the next
 RESYNC_REQ resumes from the last persisted (or DONE-settled) watermark —
-replayed prefix entries are idempotently ignored.  Watermarks persist
-lazily (every 4096 applied entries during a stream, always at DONE),
-folded into the regular checkpoint batch: a crash replays at most one
-4096-entry prefix at the next connect.
+replayed prefix entries are idempotently ignored.  The persisted
+watermark and the WM_ECHO claim never move past an entry whose fetch is
+unfinished: a known journal seq holds it below the earliest pending
+fetch, and a fetch from an announce outside RESYNC or an unordered
+full-pull entry (no journal seq) freezes it at the persisted value until
+the fetch finishes or is superseded.  A fetch that gives up keeps its
+hold, so a later diff or reconnect re-drives it.  Watermarks persist
+lazily (every 4096 safe entries and at DONE, plus when holds clear),
+folded into the regular checkpoint batch: a crash replays from at most
+the held watermark at the next connect.
 
 Per-path semantics inside a diff stream are identical to a full pull
 (`entryAction`: fetch/adopt/tombstone/ignore by `relate()` on versions);

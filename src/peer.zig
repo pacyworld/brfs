@@ -66,6 +66,20 @@ pub const RemoteMove = struct {
 
 pub const remote_move_timeout_ms: i64 = 2_000;
 
+/// One fetch hold on this peer's journal watermark.  seq is the entry's
+/// journal sequence; 0 means unknown (announce outside a RESYNC, or a full
+/// pull entry) and blocks any advance past the persisted watermark.
+pub const WmHold = struct {
+    seq: u64,
+    ver: contentset.Version,
+};
+
+fn wmSeqOrder(_: void, a: u64, b: u64) std.math.Order {
+    return std.math.order(a, b);
+}
+
+const WmSeqQueue = std.PriorityQueue(u64, void, wmSeqOrder);
+
 pub const Peer = struct {
     alloc: Allocator,
     fd: posix.fd_t = -1,
@@ -91,10 +105,16 @@ pub const Peer = struct {
     next_retry_ms: i64 = 0,
     backoff_ms: i64 = backoff_initial_ms,
     moves: std.AutoHashMap(u32, RemoteMove), // cookie -> pending MOVE_FROM
-    /// Phase 3b: in-flight RESYNC stream's highest applied journal seq
-    /// from this peer (reset per RESYNC_REQ; persisted to the content set
-    /// lazily and at RESYNC_DONE).
-    rs_jseq: u64 = 0,
+    /// Phase 3b: highest journal seq applied/seen from this peer in the
+    /// current RESYNC stream ignoring fetch holds.  Published watermarks
+    /// and WM_ECHO are derived from this minus pending holds.
+    wm_candidate: u64 = 0,
+    /// Per-path fetch holds blocking this peer's watermark.
+    wm_holds: std.StringHashMap(WmHold),
+    /// Reference counts over held seqs for lazy min lookup.
+    wm_seq_counts: std.AutoHashMap(u64, u32),
+    wm_seq_heap: WmSeqQueue,
+    wm_no_seq_holds: u32 = 0,
     /// Phase 3b, serve side: this peer was served through this committed
     /// journal head (the DONE it got).  The checkpoint-follow pass
     /// re-serves the newly durable tail without waiting for a reconnect.
@@ -119,10 +139,20 @@ pub const Peer = struct {
     rl_last_refill_ms: i64 = 0,
 
     pub fn init(alloc: Allocator) Peer {
-        return .{ .alloc = alloc, .moves = std.AutoHashMap(u32, RemoteMove).init(alloc) };
+        return .{
+            .alloc = alloc,
+            .moves = std.AutoHashMap(u32, RemoteMove).init(alloc),
+            .wm_holds = std.StringHashMap(WmHold).init(alloc),
+            .wm_seq_counts = std.AutoHashMap(u64, u32).init(alloc),
+            .wm_seq_heap = WmSeqQueue.init(alloc, {}),
+        };
     }
 
     pub fn deinit(self: *Peer) void {
+        self.clearWmHolds();
+        self.wm_holds.deinit();
+        self.wm_seq_counts.deinit();
+        self.wm_seq_heap.deinit();
         self.closeFd();
         self.rbuf.deinit(self.alloc);
         self.wbuf.deinit(self.alloc);
@@ -130,6 +160,85 @@ pub const Peer = struct {
         while (mit.next()) |e| self.alloc.free(e.value_ptr.path);
         self.moves.deinit();
         if (self.tls_scratch.len > 0) self.alloc.free(self.tls_scratch);
+    }
+
+    pub fn clearWmHolds(self: *Peer) void {
+        var hit = self.wm_holds.iterator();
+        while (hit.next()) |e| self.alloc.free(e.key_ptr.*);
+        self.wm_holds.clearRetainingCapacity();
+        self.wm_seq_counts.clearRetainingCapacity();
+        while (self.wm_seq_heap.removeOrNull()) |_| {}
+        self.wm_no_seq_holds = 0;
+    }
+
+    fn addWmSeq(self: *Peer, seq: u64) !void {
+        const gop = try self.wm_seq_counts.getOrPut(seq);
+        if (gop.found_existing) {
+            gop.value_ptr.* += 1;
+            return;
+        }
+        gop.value_ptr.* = 1;
+        errdefer _ = self.wm_seq_counts.remove(seq);
+        try self.wm_seq_heap.add(seq);
+    }
+
+    fn dropWmSeq(self: *Peer, seq: u64) void {
+        const c = self.wm_seq_counts.getPtr(seq) orelse return;
+        if (c.* > 1) {
+            c.* -= 1;
+        } else {
+            _ = self.wm_seq_counts.remove(seq);
+        }
+    }
+
+    /// Record that this peer's watermark must wait for path@ver.  seq 0
+    /// blocks all advancement; a known seq replaces an unknown hold for
+    /// the same path+ver, and the earliest known seq wins.
+    pub fn addWmHold(self: *Peer, path: []const u8, seq: u64, ver: contentset.Version) !void {
+        if (self.wm_holds.getPtr(path)) |h| {
+            if (h.ver.eql(ver)) {
+                if (h.seq == 0 and seq > 0) {
+                    try self.addWmSeq(seq);
+                    self.wm_no_seq_holds -|= 1;
+                    h.seq = seq;
+                } else if (h.seq > 0 and seq > 0 and seq < h.seq) {
+                    try self.addWmSeq(seq);
+                    self.dropWmSeq(h.seq);
+                    h.seq = seq;
+                }
+                return;
+            }
+            _ = self.removeWmHold(path);
+        }
+        const owned = try self.alloc.dupe(u8, path);
+        errdefer self.alloc.free(owned);
+        try self.wm_holds.put(owned, .{ .seq = seq, .ver = ver });
+        if (seq == 0) {
+            self.wm_no_seq_holds += 1;
+        } else {
+            errdefer _ = self.wm_holds.remove(owned);
+            try self.addWmSeq(seq);
+        }
+    }
+
+    pub fn removeWmHold(self: *Peer, path: []const u8) bool {
+        const kv = self.wm_holds.fetchRemove(path) orelse return false;
+        self.alloc.free(kv.key);
+        if (kv.value.seq == 0) {
+            self.wm_no_seq_holds -|= 1;
+        } else {
+            self.dropWmSeq(kv.value.seq);
+        }
+        return true;
+    }
+
+    /// Lowest known held seq, popping stale heap entries.
+    pub fn minWmHoldSeq(self: *Peer) ?u64 {
+        while (self.wm_seq_heap.peek()) |seq| {
+            if (self.wm_seq_counts.contains(seq)) return seq;
+            _ = self.wm_seq_heap.remove();
+        }
+        return null;
     }
 
     pub fn noteRemoteMove(self: *Peer, cookie: u32, path: []const u8, ver: contentset.Version, is_dir: bool, now_ms: i64) !void {
@@ -193,7 +302,8 @@ pub const Peer = struct {
         self.node_id = 0;
         self.member = null;
         self.violations = 0;
-        self.rs_jseq = 0;
+        self.clearWmHolds();
+        self.wm_candidate = 0;
         self.rs_served = 0;
         self.rs_served_valid = false;
         self.rs_deferred = null;
