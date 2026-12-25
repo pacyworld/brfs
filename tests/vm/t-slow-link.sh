@@ -7,6 +7,12 @@
 # Phase 2: freeze A mid-transfer.  B must detect the silent peer after
 # 30 s, drop it and retry; after A resumes the file must converge on B
 # and C without manual resync.
+# Phase 3: three-node burst; no missing-source NACKs.
+# Phase 4: 1Mbps join of 50,000 records; no fetch-silent drops.
+# Phase 5: immutable target directory; install retry delay grows to the
+# 30 s cap and the file lands once the directory is writable.
+# Phase 6: changed-then-renamed file while the new content is in flight;
+# the new content must land under the new name with matching hashes.
 #
 # usage: sh tests/vm/t-slow-link.sh
 set -u
@@ -72,7 +78,10 @@ write_files() { # write_files <ip> <prefix> <n> <size-kb>
 wait_started() {
 	i=0
 	while [ $i -lt 600 ]; do
-		CTL "$1" started >/dev/null 2>&1 && return 0
+		if CTL "$1" started >/dev/null 2>&1 &&
+		   R "$1" 'doas /tmp/brfsctl status >/dev/null 2>&1'; then
+			return 0
+		fi
 		sleep 0.1; i=$((i+1))
 	done
 	return 1
@@ -232,6 +241,10 @@ wait_live $A a 50000 1200 || fail "A did not record 50,000 live files"
 WAN $A set 12 $B - - 1Mbit/s
 WAN $B set 11 $A - - 1Mbit/s
 CTL $B reset
+# Pre-create the directory entries on B: creating 49k directories under
+# concurrent resync writes trips a guest UFS softdep mkdirat panic; existing
+# paths make makePath take the EEXIST branch without allocating new blocks.
+R $B "cd $TREE && jot -w 'd-%d' 49000 0 48999 | xargs mkdir"
 CTL $B start
 i=0
 while [ $i -lt 960 ]; do
@@ -244,6 +257,50 @@ silent=$(R $B "doas grep -cF 'fetch silent' $LOG 2>/dev/null || true" | tr -d ' 
 note "  phase 4 joined 50k records at 1Mbps with zero silent-peer drops"
 CTL $B stop
 wan_clear_all
+for ip in $A $B $C; do CTL "$ip" reset; done
+
+# ----------------------------------- phase 5: install retry backoff
+note "Phase 5: immutable target dir -> growing retry delay, then converge"
+reset_rig
+R $A "mkdir $TREE/d"
+i=0
+while [ $i -lt 120 ]; do
+	R $B "test -d $TREE/d" && break
+	sleep 0.25; i=$((i+1))
+done
+R $B "test -d $TREE/d" || fail "phase 5: d not replicated before chflags"
+R $B "doas chflags schg $TREE/d" || fail "phase 5: chflags schg d failed"
+R $A "head -c 2097152 /dev/urandom > $TREE/d/x"
+want=$(sha_on $A "$TREE/d/x")
+sleep 40
+delays=$(R $B "doas grep -a 'fetch d/x failed' $LOG | sed -n 's/.*retry in \\([0-9][0-9]*\\)ms.*/\\1/p'" | tr '\n' ' ')
+nfails=$(R $B "doas grep -ac 'install d/x failed' $LOG 2>/dev/null || true" | tr -d ' \r\n')
+R $B "doas chflags noschg $TREE/d"
+[ -n "$nfails" ] && [ "$nfails" -ge 4 ] && [ "$nfails" -le 20 ] || fail "phase 5: unexpected install failure count ($nfails)"
+maxd=$(printf '%s\n' $delays | sort -n | tail -1)
+ones=$(printf '%s\n' $delays | grep -cx 1000 || true)
+[ "$ones" -le 1 ] || fail "phase 5: retry delay stayed at 1000ms ($delays)"
+[ -n "$maxd" ] && [ "$maxd" -ge 16000 ] || fail "phase 5: retry delay did not grow ($delays)"
+wait_file $B d/x "$want" 90 || fail "phase 5: d/x did not land after unlock"
+note "  phase 5 failures=$nfails delays='$delays' landed after unlock"
+
+# ----------------------------------- phase 6: change then rename race
+note "Phase 6: changed-then-renamed file lands new content under new name"
+reset_rig
+R $A "head -c 4194304 /dev/urandom > $TREE/r1"
+old=$(sha_on $A "$TREE/r1")
+wait_file $B r1 "$old" 120 || fail "phase 6: initial r1 did not converge on B"
+set_rate $A 200000 || fail "phase 6: set A rate_limit"
+R $A "head -c 4194304 /dev/urandom > /tmp/r1new; cat /tmp/r1new > $TREE/r1"
+sleep 5
+R $A "mv $TREE/r1 $TREE/r2"
+sleep 3
+set_rate $A - || fail "phase 6: restore A rate_limit"
+want2=$(sha_on $A "$TREE/r2")
+wait_file $B r2 "$want2" 120 || fail "phase 6: r2 new content did not converge on B"
+R $B "test ! -e $TREE/r1" || fail "phase 6: old r1 path still exists on B"
+[ "$want2" != "$old" ] || fail "phase 6: r2 content did not change"
+note "  phase 6 r2 converged with new hash on B"
 for ip in $A $B $C; do CTL "$ip" reset; done
 
 echo

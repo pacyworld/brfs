@@ -120,6 +120,10 @@ pub const Peer = struct {
     /// not only fetch payloads.
     rx_bytes_total: u64 = 0,
     last_rx_ms: i64 = 0,
+    /// When this peer started owing a fetch answer (outstanding request
+    /// bytes or an unfinished manifest); 0 while it owes nothing.  Peer
+    /// silence is counted from max(last_rx_ms, owed_since_ms).
+    owed_since_ms: i64 = 0,
     /// Active fetch scheduler state for this peer.  Paths are owned copies
     /// of the in-flight fetch keys.
     active_fetches: std.ArrayList([]u8) = .empty,
@@ -333,6 +337,7 @@ pub const Peer = struct {
         self.wm_candidate = 0;
         self.rx_bytes_total = 0;
         self.last_rx_ms = 0;
+        self.owed_since_ms = 0;
         for (self.active_fetches.items) |path| self.alloc.free(path);
         self.active_fetches.clearRetainingCapacity();
         self.fetch_rr = 0;
@@ -626,6 +631,7 @@ pub const Peer = struct {
         self.violations = 0;
         self.backoff_ms = backoff_initial_ms;
         self.last_rx_ms = nowMs();
+        self.owed_since_ms = 0;
     }
 };
 

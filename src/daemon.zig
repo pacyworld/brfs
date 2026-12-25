@@ -215,6 +215,10 @@ const Incoming = struct {
     /// source NACKs a CHUNK_REQ: the fetch restarts as a plain pull.
     rdc: ?RdcFetch = null,
     rdc_disabled: bool = false,
+    /// A completing fetch redirected by a rename: the install result lands
+    /// under this path at this version instead of the original path.
+    renamed_to: ?[]u8 = null,
+    renamed_ver: Version = .{},
 
     fn markTried(self: *Incoming, node_id: u64) void {
         if (self.wasTried(node_id)) return;
@@ -235,6 +239,15 @@ const Incoming = struct {
 const fetch_timeout_ms: i64 = 30_000;
 const retry_delay_initial_ms: i64 = 1_000;
 const retry_delay_max_ms: i64 = 30_000;
+
+/// Directory rename waiting for its completing child fetches to land before
+/// it is applied; holds the peer's watermark until then.
+const DeferredRename = struct {
+    from: []u8,
+    to: []u8,
+    ver: Version,
+    source_id: u64,
+};
 /// Named cap on active fetches per peer; the byte budget (fetch_window)
 /// bounds queued request bytes separately.
 const max_active_fetches_per_peer: usize = 128;
@@ -725,6 +738,7 @@ pub const Daemon = struct {
     queue_free: u32 = none_u32,
     source_queues: std.AutoHashMap(u64, SourceQueue),
     retry_heap: std.ArrayList(RetryItem) = .empty,
+    deferred_renames: std.ArrayList(DeferredRename) = .empty,
     orphan_owners: std.ArrayList(u64) = .empty,
     activating_queue: bool = false,
     queue_dirty: bool = false,
@@ -1225,8 +1239,12 @@ pub const Daemon = struct {
             // space transitions, so a parked peer gets none).
             if (p.parked(self.rate_limit)) best = @min(best, rl_wake_ms);
             if (p.state == .ready and p.active_fetches.items.len > 0) {
-                const due = p.last_rx_ms + fetch_timeout_ms;
-                if (due > now) best = @min(best, due - now);
+                self.refreshPeerOwed(p, now);
+                if (p.owed_since_ms != 0) {
+                    const owed_from = @max(p.last_rx_ms, p.owed_since_ms);
+                    const due = owed_from + fetch_timeout_ms;
+                    best = @min(best, if (due > now) due - now else 1);
+                }
                 for (p.active_fetches.items) |path| {
                     const inc = self.incoming.getPtr(path) orelse continue;
                     if (!inc.active or inc.completing) continue;
@@ -2189,10 +2207,11 @@ pub const Daemon = struct {
         // complete() gave for free (V1 installing while V2 is announced).
         if (self.incoming.get(m.path)) |inc| {
             switch (contentset.relate(m.ver, inc.ver)) {
-                .same, .older => {
+                .same => {
                     self.noteFetchDemand(p, m.path);
                     return;
                 },
+                .older => return,
                 .conflict_stored_wins => return,
                 else => {},
             }
@@ -2268,6 +2287,10 @@ pub const Daemon = struct {
                 rs.deinit(self.alloc);
                 old.rdc = null;
             }
+            if (old.renamed_to) |np| {
+                self.alloc.free(np);
+                old.renamed_to = null;
+            }
             self.detachFetch(path, old);
         }
         if (!was_completing and self.inst.fetchInProgress(path))
@@ -2296,19 +2319,25 @@ pub const Daemon = struct {
         }
     }
 
-    /// Retarget a queued or active fetch to a renamed path, keeping its
-    /// metadata and failure retry state.
+    /// Retarget a queued/active fetch (or a completing install) to a renamed
+    /// path, keeping its metadata and moving the watermark hold with it.
     fn retargetFetch(self: *Daemon, p: *Peer, old_path: []const u8, new_path: []const u8, new_ver: Version) bool {
-        const inc = self.incoming.get(old_path) orelse return false;
-        if (inc.completing) return false;
-        const meta = inc;
+        const inc = self.incoming.getPtr(old_path) orelse return false;
+        if (inc.completing) {
+            const owned = self.alloc.dupe(u8, new_path) catch return false;
+            if (inc.renamed_to) |np| self.alloc.free(np);
+            inc.renamed_to = owned;
+            inc.renamed_ver = new_ver;
+            self.moveWmHolds(old_path, new_path, new_ver);
+            return true;
+        }
+        const meta = inc.*;
         self.abortIncoming(old_path);
-        self.releaseWmHolds(old_path, new_ver);
+        self.moveWmHolds(old_path, new_path, new_ver);
         self.startFetch(p, new_path, new_ver, meta.size, meta.sha256, meta.mode, meta.mtime_sec, meta.mtime_nsec);
         if (self.incoming.getPtr(new_path)) |ni| {
             ni.retries = meta.retries;
             ni.rdc_disabled = meta.rdc_disabled;
-            ni.retry_backoff_ms = meta.retry_backoff_ms;
         }
         return true;
     }
@@ -2657,13 +2686,20 @@ pub const Daemon = struct {
     }
 
     fn activateFetch(self: *Daemon, p: *Peer, inc: *Incoming, path: []const u8) bool {
-        if (p.state != .ready or inc.active or inc.completing) return false;
-        if (p.active_fetches.items.len >= max_active_fetches_per_peer) return false;
-        const owned = self.alloc.dupe(u8, path) catch return false;
+        if (inc.active or inc.completing) return false;
+        if (p.state != .ready or p.active_fetches.items.len >= max_active_fetches_per_peer) {
+            self.armRetry(path, "source unavailable at activation");
+            return false;
+        }
+        const owned = self.alloc.dupe(u8, path) catch {
+            self.armRetry(path, "activate path allocation failed");
+            return false;
+        };
         const now = peer_mod.nowMs();
         const was_empty = p.active_fetches.items.len == 0;
         p.active_fetches.append(self.alloc, owned) catch {
             self.alloc.free(owned);
+            self.armRetry(path, "activate active-list allocation failed");
             return false;
         };
         if (was_empty) p.last_rx_ms = now;
@@ -2709,6 +2745,7 @@ pub const Daemon = struct {
         p.fetch_outstanding -|= inc.outstanding;
         inc.outstanding = 0;
         if (p.active_fetches.items.len == 0 or p.fetch_rr >= p.active_fetches.items.len) p.fetch_rr = 0;
+        self.refreshPeerOwed(p, peer_mod.nowMs());
     }
 
     /// Remove the fetch from its peer's active list and release its byte
@@ -2735,6 +2772,7 @@ pub const Daemon = struct {
             if (inc.rdc) |*rs| rs.deinit(self.alloc);
             inc.rdc = null;
         }
+        if (found) |q| self.refreshPeerOwed(q, peer_mod.nowMs());
         return found;
     }
 
@@ -2753,9 +2791,48 @@ pub const Daemon = struct {
         return @max(@as(u64, installer.chunk_size), self.fetch_window);
     }
 
+    fn fetchOwesAnswer(inc: *const Incoming) bool {
+        if (!inc.active or inc.completing) return false;
+        if (inc.outstanding > 0) return true;
+        if (inc.rdc) |rs| if (!rs.manifest_done) return true;
+        return false;
+    }
+
+    fn peerOwesAnswer(self: *Daemon, p: *const Peer) bool {
+        for (p.active_fetches.items) |path| {
+            const inc = self.incoming.getPtr(path) orelse continue;
+            if (fetchOwesAnswer(inc)) return true;
+        }
+        return false;
+    }
+
+    fn refreshPeerOwed(self: *Daemon, p: *Peer, now: i64) void {
+        if (p.state != .ready) {
+            p.owed_since_ms = 0;
+            return;
+        }
+        if (self.peerOwesAnswer(p)) {
+            if (p.owed_since_ms == 0) p.owed_since_ms = now;
+        } else {
+            p.owed_since_ms = 0;
+        }
+    }
+
+    fn moveWmHolds(self: *Daemon, from: []const u8, to: []const u8, ver: Version) void {
+        for (self.peers.items) |q| {
+            if (q.state != .ready) continue;
+            const h = q.wm_holds.get(from) orelse continue;
+            q.addWmHold(to, h.seq, ver) catch {
+                log(.err, "cannot move watermark hold {s} -> {s}", .{ from, to });
+                continue;
+            };
+            _ = q.removeWmHold(from);
+        }
+    }
+
     fn noteFetchRequest(self: *Daemon, p: *Peer, inc: *Incoming) void {
-        _ = self;
         inc.progress_rx_bytes = p.rx_bytes_total;
+        self.refreshPeerOwed(p, peer_mod.nowMs());
     }
 
     fn noteFetchProgress(self: *Daemon, p: *Peer, inc: *Incoming) void {
@@ -2763,14 +2840,13 @@ pub const Daemon = struct {
         const now = peer_mod.nowMs();
         inc.deadline_ms = now + fetch_timeout_ms;
         inc.progress_rx_bytes = p.rx_bytes_total;
-        inc.retry_backoff_ms = retry_delay_initial_ms;
     }
 
     fn noteFetchDelivered(self: *Daemon, p: *Peer, inc: *Incoming, len: usize) void {
-        _ = self;
         const n = @min(inc.outstanding, @as(u64, len));
         inc.outstanding -= n;
         p.fetch_outstanding -|= n;
+        self.refreshPeerOwed(p, peer_mod.nowMs());
     }
 
     /// Round-robin chunk pump under the per-peer byte budget and fair
@@ -2875,10 +2951,88 @@ pub const Daemon = struct {
         self.requeueFailedFetch(path, source_id, why);
     }
 
+    /// Apply the old-content rename after a completing fetch's install
+    /// failed: move the old file/placeholder record to the new path and let
+    /// the retry fetch the new content at the rename version there.
+    fn applyDeferredFileRenamePlaceholder(self: *Daemon, from: []const u8, to: []const u8, new_ver: Version) void {
+        const rec_copy: ?contentset.Record = if (self.cs.lookup(from)) |r| r.* else null;
+        _ = self.renamePathWithEcho(from, to);
+        if (rec_copy) |rc| {
+            var dst = rc;
+            dst.state = .live; // keep the old content version as a placeholder
+            if (self.inst.absPath(to)) |abs_to| {
+                defer self.alloc.free(abs_to);
+                if (installer.statPath(abs_to)) |st| {
+                    dst.id = .{ .fsid = self.tree_fsid, .fileid = @intCast(st.ino), .gen = @intCast(st.gen) };
+                    dst.size = @intCast(@max(st.size, 0));
+                    dst.mtime_sec = @intCast(st.mtim.sec);
+                    dst.mtime_nsec = @intCast(@max(st.mtim.nsec, 0));
+                } else |_| {}
+            } else |_| {}
+            self.cs.upsert(to, dst) catch {};
+            var tomb = dst;
+            tomb.state = .deleted;
+            tomb.ver = new_ver;
+            self.cs.upsert(from, tomb) catch {};
+            if (!rc.is_dir and rc.size >= self.rdc_min) self.rdcRenamePath(from, to);
+        } else {
+            var tomb = contentset.Record{ .ver = new_ver, .state = .deleted };
+            if (self.cs.lookup(from)) |old| tomb.id = old.id;
+            self.cs.upsert(from, tomb) catch {};
+        }
+        self.releaseWmHolds(from, new_ver);
+    }
+
     /// Retry a completing fetch whose worker install failed.
     fn retryCompletingFetch(self: *Daemon, path: []const u8, ver: Version, source_id: u64, why: []const u8) void {
         const inc = self.incoming.getPtr(path) orelse return;
         if (!inc.ver.eql(ver) or !inc.completing) return;
+        if (inc.renamed_to) |new_path| {
+            const new_ver = inc.renamed_ver;
+            const meta = inc.*;
+            const np_owned = self.alloc.dupe(u8, new_path) catch return;
+            defer self.alloc.free(np_owned);
+            const np = np_owned;
+            inc.completing = false;
+            inc.active = false;
+            inc.outstanding = 0;
+            self.applyDeferredFileRenamePlaceholder(path, np, new_ver);
+            if (self.incoming.fetchRemove(path)) |kv| self.freeIncoming(kv);
+            const key = self.alloc.dupe(u8, np) catch return;
+            const gop = self.incoming.getOrPut(np) catch {
+                self.alloc.free(key);
+                return;
+            };
+            if (gop.found_existing) {
+                self.alloc.free(key);
+                if (gop.value_ptr.active) _ = self.cancelActiveFetch(np, gop.value_ptr);
+                if (gop.value_ptr.rdc) |*rs| rs.deinit(self.alloc);
+                if (gop.value_ptr.renamed_to) |old_np| self.alloc.free(old_np);
+                self.detachFetch(np, gop.value_ptr);
+            } else {
+                gop.key_ptr.* = key;
+            }
+            gop.value_ptr.* = Incoming{
+                .ver = new_ver,
+                .size = meta.size,
+                .sha256 = meta.sha256,
+                .mode = meta.mode,
+                .mtime_sec = meta.mtime_sec,
+                .mtime_nsec = meta.mtime_nsec,
+                .deadline_ms = 0,
+                .hint_id = meta.hint_id,
+                .restarted = true,
+                .tried = meta.tried,
+                .tried_n = meta.tried_n,
+                .retries = meta.retries,
+                .rdc_disabled = meta.rdc_disabled,
+            };
+            if (self.readyPeer(source_id) orelse self.readyPeer(meta.hint_id)) |q| {
+                _ = self.holdEntry(q, np, 0, new_ver);
+            }
+            self.requeueFailedFetch(np, source_id, why);
+            return;
+        }
         inc.completing = false;
         inc.active = false;
         inc.outstanding = 0;
@@ -2967,6 +3121,7 @@ pub const Daemon = struct {
 
     fn onFetchData(self: *Daemon, p: *Peer, m: protocol.FetchData) void {
         if (p.state != .ready) return;
+        var restarted = false;
         if (self.incoming.get(m.path)) |inc| {
             if (!inc.ver.eql(m.ver)) return; // stale attempt
             if (inc.completing or !inc.active) return;
@@ -2975,11 +3130,17 @@ pub const Daemon = struct {
                 self.onFetchDataRdc(p, m);
                 return;
             }
+            restarted = inc.restarted;
         } else if (!self.inst.fetchInProgress(m.path)) {
             // D36 window tail after fetch removal: trailing empty DATA.
             return;
         }
         self.inst.writeChunk(m.path, m.ver, m.offset, m.data) catch |err| {
+            if (restarted and err == error.GapInFetch) {
+                // Late frame from the previous attempt of this same version.
+                if (self.incoming.getPtr(m.path)) |inc| self.noteFetchProgress(p, inc);
+                return;
+            }
             log(.warn, "writeChunk {s}: {s}", .{ m.path, @errorName(err) });
             self.failFetch(m.path, p.node_id, "writeChunk failed");
             return;
@@ -3050,12 +3211,20 @@ pub const Daemon = struct {
         if (inc.source() != p.node_id) return;
         const rs = &(inc.rdc orelse return);
         if (rs.lit_out.items.len == 0) {
+            if (rs.restarted) {
+                self.noteFetchProgress(p, inc);
+                return;
+            }
             log(.warn, "rdc fetch {s}: unsolicited literal at off={d}; retrying", .{ m.path, m.offset });
             self.failFetch(m.path, p.node_id, "rdc unsolicited literal");
             return;
         }
         const head = rs.lit_out.items[0];
         if (m.offset != head.off or m.data.len > head.len) {
+            if (rs.restarted) {
+                self.noteFetchProgress(p, inc);
+                return;
+            }
             log(.warn, "rdc fetch {s}: literal desync (got off={d} len={d}, want off={d} len<={d}); retrying", .{
                 m.path, m.offset, m.data.len, head.off, head.len,
             });
@@ -3063,6 +3232,10 @@ pub const Daemon = struct {
             return;
         }
         if (m.data.len == 0) {
+            if (rs.restarted) {
+                self.noteFetchProgress(p, inc);
+                return;
+            }
             log(.warn, "rdc fetch {s}: empty literal (shrank at sender?); retrying", .{m.path});
             self.failFetch(m.path, p.node_id, "rdc empty literal");
             return;
@@ -3082,6 +3255,7 @@ pub const Daemon = struct {
         self.noteFetchProgress(p, inc);
         self.driveRdc(p, m.path);
         if (p.state == .ready) self.pumpPeer(p);
+        if (p.state == .ready) self.refreshPeerOwed(p, peer_mod.nowMs());
     }
 
     // ---- D37: RDC chunk-manifest fetch path ----
@@ -3473,6 +3647,7 @@ pub const Daemon = struct {
         if (inc.size > 0 and rs.manifest_cursor == inc.size) rs.manifest_done = true;
         self.driveRdc(p, m.path);
         if (p.state == .ready) self.pumpPeer(p);
+        if (p.state == .ready) self.refreshPeerOwed(p, peer_mod.nowMs());
     }
 
     /// Classify newly arrived segs (local-seed copy vs literal), launch
@@ -3705,11 +3880,69 @@ pub const Daemon = struct {
             self.failFetch(path, source_id, "source gone");
             return;
         };
+        self.refreshPeerOwed(q, peer_mod.nowMs());
         self.driveRdc(q, path);
         if (q.state == .ready) self.pumpPeer(q);
+        if (q.state == .ready) self.refreshPeerOwed(q, peer_mod.nowMs());
     }
 
     const nack_no_rdc: u16 = 3;
+
+    /// Completion result for a fetch redirected by a rename: move the
+    /// installed new content from the old path to the new one, tombstone the
+    /// old path, and record the new path at the rename version.
+    fn finishRenamedInstall(self: *Daemon, res: *installer.CompleteResult, old_path: []const u8, new_path: []const u8, new_ver: Version) void {
+        const old_abs = self.inst.absPath(old_path) catch return;
+        defer self.alloc.free(old_abs);
+        const new_abs = self.inst.absPath(new_path) catch return;
+        defer self.alloc.free(new_abs);
+        var old_exists = true;
+        if (installer.statPath(old_abs)) |_| {} else |_| {
+            old_exists = false;
+        }
+        if (old_exists) {
+            if (std.fs.path.dirname(new_abs)) |dir| std.fs.cwd().makePath(dir) catch {};
+            if (self.inst.quarantine(new_path) catch null) |qn| self.alloc.free(qn);
+            self.jr.clearEcho(old_path);
+            self.jr.noteEcho(old_path, .move_from, [_]u8{0} ** 32, 0) catch {};
+            self.jr.noteEchoRename(new_path, res.job.size, res.job.fileid, res.job.gen) catch {};
+            posix.rename(old_abs, new_abs) catch |err| {
+                log(.warn, "install rename {s} -> {s} failed: {s}", .{ old_path, new_path, @errorName(err) });
+                self.jr.clearEcho(old_path);
+                self.jr.clearEcho(new_path);
+                self.retryCompletingFetch(old_path, res.job.ver, res.job.ack_peer, @errorName(err));
+                return;
+            };
+        } else {
+            const st = installer.statPath(new_abs) catch {
+                log(.warn, "install rename {s} -> {s}: target missing after worker install", .{ old_path, new_path });
+                self.retryCompletingFetch(old_path, res.job.ver, res.job.ack_peer, "rename target missing");
+                return;
+            };
+            if (@as(u64, @intCast(@max(st.size, 0))) != res.job.size) {
+                log(.warn, "install rename {s} -> {s}: target size mismatch", .{ old_path, new_path });
+                self.retryCompletingFetch(old_path, res.job.ver, res.job.ack_peer, "rename target size");
+                return;
+            }
+        }
+        self.cs.learnId(self.tree_fsid, res.job.fileid, res.job.gen, new_path) catch {};
+        var tomb = contentset.Record{ .ver = new_ver, .state = .deleted };
+        if (self.cs.lookup(old_path)) |oldrec| tomb.id = oldrec.id;
+        self.cs.upsert(old_path, tomb) catch {};
+        self.releaseWmHolds(old_path, new_ver);
+        self.upsertFromWire(new_path, new_ver, false, res.job.mode, res.job.size, res.job.mtime_sec, res.job.mtime_nsec, res.job.sha256);
+        if (res.job.rdc_chunks.len > 0) {
+            self.rdcIndexAdd(new_path, res.job.rdc_chunks);
+            self.alloc.free(res.job.rdc_chunks);
+            res.job.rdc_chunks = &.{};
+        }
+        if (self.readyPeer(res.job.ack_peer)) |q|
+            self.pushTo(q, .{ .fetch_ack = .{ .ver = new_ver, .path = new_path, .sha256 = res.job.sha256 } });
+        log(.info, "installed renamed {s} -> {s} v=({x},{d}) size={d}", .{
+            old_path, new_path, new_ver.origin, new_ver.seq, res.job.size,
+        });
+        self.dropIncoming(old_path, res.job.ver);
+    }
 
     /// Completion worker -> core: an install finished (or failed).
     fn onInstalled(self: *Daemon, res: *installer.CompleteResult) void {
@@ -3729,6 +3962,16 @@ pub const Daemon = struct {
             self.jr.clearEcho(path);
             self.retryCompletingFetch(path, res.job.ver, res.job.ack_peer, @errorName(err));
             return;
+        }
+
+        if (self.incoming.getPtr(path)) |inc| {
+            if (inc.completing and inc.ver.eql(res.job.ver)) {
+                if (inc.renamed_to) |new_path| {
+                    const new_ver = inc.renamed_ver;
+                    self.finishRenamedInstall(res, path, new_path, new_ver);
+                    return;
+                }
+            }
         }
 
         // A newer tombstone/record may have landed while the worker was
@@ -3811,6 +4054,7 @@ pub const Daemon = struct {
         if (v.queue_node != none_u32) self.removeQueueNodeRaw(v.queue_node);
         if (v.retry_index != none_u32) self.retryRemoveIndexRaw(v.retry_index, kv0.key);
         if (v.rdc) |*r| r.deinit(self.alloc);
+        if (v.renamed_to) |np| self.alloc.free(np);
         self.alloc.free(kv0.key);
     }
 
@@ -3833,6 +4077,7 @@ pub const Daemon = struct {
             .manifest => |*mr| self.onManifestReady(mr),
             .copy => |*cr| self.onCopyResult(cr),
         };
+        self.flushDeferredRenames();
     }
 
     fn onFetchAck(self: *Daemon, p: *Peer, m: protocol.FetchAck) void {
@@ -3919,15 +4164,157 @@ pub const Daemon = struct {
         }
     }
 
+    fn pathUnderPrefix(path: []const u8, prefix: []const u8) bool {
+        return path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/';
+    }
+
+    fn hasCompletingUnder(self: *Daemon, prefix: []const u8) bool {
+        var it = self.incoming.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.completing and pathUnderPrefix(e.key_ptr.*, prefix)) return true;
+        }
+        return false;
+    }
+
+    fn hasPendingUnder(self: *Daemon, prefix: []const u8) bool {
+        var it = self.incoming.iterator();
+        while (it.next()) |e| {
+            if (pathUnderPrefix(e.key_ptr.*, prefix)) return true;
+        }
+        return false;
+    }
+
+    fn anyReadyPeer(self: *Daemon) ?*Peer {
+        for (self.peers.items) |p| {
+            if (p.state == .ready) return p;
+        }
+        return null;
+    }
+
+    fn renamePathWithEcho(self: *Daemon, from: []const u8, to: []const u8) bool {
+        const abs_from = self.inst.absPath(from) catch return false;
+        defer self.alloc.free(abs_from);
+        const abs_to = self.inst.absPath(to) catch return false;
+        defer self.alloc.free(abs_to);
+        var fileid: u64 = 0;
+        var gen: u64 = 0;
+        var size: u64 = 0;
+        if (installer.statPath(abs_from)) |st| {
+            size = @intCast(@max(st.size, 0));
+            fileid = @intCast(st.ino);
+            gen = @intCast(st.gen);
+        } else |_| {}
+        self.jr.noteEcho(from, .move_from, [_]u8{0} ** 32, 0) catch {};
+        if (fileid != 0) {
+            self.jr.noteEchoRename(to, size, fileid, gen) catch {};
+        } else {
+            self.jr.noteEcho(to, .install, [_]u8{0} ** 32, 0) catch {};
+        }
+        posix.rename(abs_from, abs_to) catch {
+            self.jr.clearEcho(from);
+            self.jr.clearEcho(to);
+            return false;
+        };
+        return true;
+    }
+
+    fn deferDirectoryRename(self: *Daemon, p: *Peer, from: []const u8, to: []const u8, ver: Version) bool {
+        var paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (paths.items) |rp| self.alloc.free(rp);
+            paths.deinit(self.alloc);
+        }
+        var it = self.incoming.iterator();
+        while (it.next()) |e| {
+            const rp = e.key_ptr.*;
+            if (!pathUnderPrefix(rp, from)) continue;
+            paths.append(self.alloc, self.alloc.dupe(u8, rp) catch return false) catch return false;
+        }
+        const owned_from = self.alloc.dupe(u8, from) catch return false;
+        const owned_to = self.alloc.dupe(u8, to) catch {
+            self.alloc.free(owned_from);
+            return false;
+        };
+        self.deferred_renames.append(self.alloc, .{
+            .from = owned_from,
+            .to = owned_to,
+            .ver = ver,
+            .source_id = p.node_id,
+        }) catch {
+            self.alloc.free(owned_from);
+            self.alloc.free(owned_to);
+            return false;
+        };
+        for (paths.items) |rp| {
+            const suffix = rp[from.len + 1 ..];
+            const newp = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ to, suffix }) catch continue;
+            defer self.alloc.free(newp);
+            self.moveWmHolds(rp, newp, ver);
+        }
+        return true;
+    }
+
+    fn flushDeferredRenames(self: *Daemon) void {
+        var i: usize = 0;
+        while (i < self.deferred_renames.items.len) {
+            const item = self.deferred_renames.items[i];
+            if (self.hasCompletingUnder(item.from)) {
+                i += 1;
+                continue;
+            }
+            const source = if (item.source_id != 0) self.readyPeer(item.source_id) else null;
+            const peer = source orelse self.anyReadyPeer();
+            if (peer == null and self.hasPendingUnder(item.from)) {
+                i += 1;
+                continue;
+            }
+            const dr = self.deferred_renames.orderedRemove(i);
+            defer self.alloc.free(dr.from);
+            defer self.alloc.free(dr.to);
+            self.applyDirRenameMove(peer, dr.from, dr.to, dr.ver);
+        }
+    }
+
+    fn applyDirRenameMove(self: *Daemon, p: ?*Peer, from: []const u8, to: []const u8, ver: Version) void {
+        const rec_copy: ?contentset.Record = if (self.cs.lookup(from)) |r| r.* else null;
+        if (!self.renamePathWithEcho(from, to)) {
+            if (p) |peer| {
+                if (!self.retargetFetch(peer, from, to, ver))
+                    self.startFetchVer(peer, to, ver);
+            }
+            return;
+        }
+        if (rec_copy) |rc| {
+            var dst = rc;
+            dst.ver = ver;
+            dst.state = .live;
+            if (self.inst.absPath(to)) |abs_to| {
+                defer self.alloc.free(abs_to);
+                if (installer.statPath(abs_to)) |st| {
+                    dst.id = .{ .fsid = self.tree_fsid, .fileid = @intCast(st.ino), .gen = @intCast(st.gen) };
+                    dst.size = @intCast(@max(st.size, 0));
+                    dst.mtime_sec = @intCast(st.mtim.sec);
+                    dst.mtime_nsec = @intCast(@max(st.mtim.nsec, 0));
+                } else |_| {}
+            } else |_| {}
+            self.cs.upsert(to, dst) catch {};
+            self.releaseWmHolds(to, ver);
+            var tomb = dst;
+            tomb.state = .deleted;
+            tomb.ver = ver;
+            self.cs.upsert(from, tomb) catch {};
+            self.releaseWmHolds(from, ver);
+        }
+        self.renameSubtreeRecords(p, from, to, ver);
+        self.rdcRenamePrefix(from, to);
+        log(.info, "applied rename {s} -> {s} v=({x},{d})", .{ from, to, ver.origin, ver.seq });
+    }
+
     /// Applied dir rename: rewrite every live descendant's record to the
     /// new path under the rename's version, tombstone the old path, and
     /// re-drive content fetches for descendants whose bytes never landed.
-    /// Every member runs the identical rewrite of the same versioned
-    /// rename, so the mesh stays coherent without per-child wire traffic.
-    /// (Rig-proven 2026-09-10: a rename racing a child's in-flight install
-    /// otherwise landed the file BACK AT THE OLD PATH — recreated parent
-    /// dir and all — then origin-noised the stray as fresh local content,
-    /// losing rdir2/f.txt mesh-wide.)
+    /// Pending child fetches keep a placeholder old-version record at the
+    /// new path until their new bytes land under the rename version.
     fn renameSubtreeRecords(self: *Daemon, p: ?*Peer, from: []const u8, to: []const u8, ver: Version) void {
         const Desc = struct { p: []u8, rec: contentset.Record };
         var descendants: std.ArrayList(Desc) = .empty;
@@ -3939,7 +4326,7 @@ pub const Daemon = struct {
         while (it.next()) |e| {
             const p2 = e.key_ptr.*;
             if (e.value_ptr.state != .live) continue;
-            if (p2.len > from.len and std.mem.startsWith(u8, p2, from) and p2[from.len] == '/') {
+            if (pathUnderPrefix(p2, from)) {
                 const owned = self.alloc.dupe(u8, p2) catch return;
                 descendants.append(self.alloc, .{ .p = owned, .rec = e.value_ptr.* }) catch {
                     self.alloc.free(owned);
@@ -3951,38 +4338,94 @@ pub const Daemon = struct {
             const suffix = d.p[from.len + 1 ..];
             const newp = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ to, suffix }) catch return;
             defer self.alloc.free(newp);
-            var nr = d.rec;
-            nr.ver = ver;
-            nr.state = .live;
-            self.cs.upsert(newp, nr) catch continue;
-            var old = nr;
-            old.state = .deleted;
-            self.cs.upsert(d.p, old) catch {};
 
-            if (d.rec.is_dir) continue; // dirs need no bytes
+            if (d.rec.is_dir) {
+                var nr = d.rec;
+                nr.ver = ver;
+                nr.state = .live;
+                self.cs.upsert(newp, nr) catch continue;
+                var old = nr;
+                old.state = .deleted;
+                old.ver = ver;
+                self.cs.upsert(d.p, old) catch {};
+                self.releaseWmHolds(newp, ver);
+                self.releaseWmHolds(d.p, ver);
+                continue;
+            }
+
+            const pending = self.incoming.contains(d.p);
+            if (pending) {
+                // The stored bytes at the new path are still the old
+                // content; keep the old record version until the retargeted
+                // fetch lands at the rename version.
+                var nr = d.rec;
+                nr.state = .live;
+                self.cs.upsert(newp, nr) catch continue;
+                var old = nr;
+                old.state = .deleted;
+                old.ver = ver;
+                self.cs.upsert(d.p, old) catch {};
+                if (p) |peer| {
+                    if (self.retargetFetch(peer, d.p, newp, ver)) continue;
+                    if (self.incoming.get(d.p)) |inf2| {
+                        if (!inf2.completing) {
+                            self.inst.abortFetch(d.p);
+                            if (self.incoming.fetchRemove(d.p)) |kv| self.freeIncoming(kv);
+                        }
+                    }
+                    self.moveWmHolds(d.p, newp, ver);
+                    self.releaseWmHolds(d.p, ver);
+                    self.startFetch(peer, newp, ver, d.rec.size, d.rec.sha256, d.rec.mode, d.rec.mtime_sec, d.rec.mtime_nsec);
+                }
+                continue;
+            }
+
             // Did the child's content survive os-side at the NEW path?
             // (settled children moved with the renamed dir; an in-flight
             // fetch staged bytes that never landed anywhere).
-            const abs_new = self.inst.absPath(newp) catch continue;
-            defer self.alloc.free(abs_new);
             var exists = false;
-            if (installer.statPath(abs_new)) |st| {
-                exists = @as(u64, @intCast(@max(st.size, 0))) == d.rec.size;
+            if (self.inst.absPath(newp)) |abs_new| {
+                defer self.alloc.free(abs_new);
+                if (installer.statPath(abs_new)) |st| {
+                    exists = @as(u64, @intCast(@max(st.size, 0))) == d.rec.size;
+                } else |_| {}
             } else |_| {}
-            if (exists) continue;
-
-            // Content fetch is receiver-side work (the rename originator
-            // owns the bytes already — it only needs its records moved).
-            const peer = p orelse continue;
-            if (self.retargetFetch(peer, d.p, newp, ver)) continue;
-            if (self.incoming.get(d.p)) |inf2| {
-                if (!inf2.completing) {
-                    self.inst.abortFetch(d.p);
-                    if (self.incoming.fetchRemove(d.p)) |kv| self.freeIncoming(kv);
-                }
+            if (exists) {
+                var nr = d.rec;
+                nr.ver = ver;
+                nr.state = .live;
+                self.cs.upsert(newp, nr) catch continue;
+                var old = nr;
+                old.state = .deleted;
+                old.ver = ver;
+                self.cs.upsert(d.p, old) catch {};
+                self.releaseWmHolds(newp, ver);
+                self.releaseWmHolds(d.p, ver);
+                continue;
             }
-            self.releaseWmHolds(d.p, ver);
-            self.startFetch(peer, newp, ver, d.rec.size, d.rec.sha256, d.rec.mode, d.rec.mtime_sec, d.rec.mtime_nsec);
+
+            // Content is missing: write a placeholder old-version record at
+            // the new path and fetch the content at the rename version.
+            var nr = d.rec;
+            nr.state = .live;
+            if (p) |peer| {
+                self.cs.upsert(newp, nr) catch continue;
+                var old = nr;
+                old.state = .deleted;
+                old.ver = ver;
+                self.cs.upsert(d.p, old) catch {};
+                self.moveWmHolds(d.p, newp, ver);
+                self.releaseWmHolds(d.p, ver);
+                self.startFetch(peer, newp, ver, d.rec.size, d.rec.sha256, d.rec.mode, d.rec.mtime_sec, d.rec.mtime_nsec);
+            } else {
+                nr.ver = ver;
+                self.cs.upsert(newp, nr) catch continue;
+                var old = nr;
+                old.state = .deleted;
+                old.ver = ver;
+                self.cs.upsert(d.p, old) catch {};
+                self.releaseWmHolds(newp, ver);
+            }
         }
         // Pending fetches for children not in the content set yet follow
         // the rename too (queued and active fetches retarget rather than
@@ -3996,7 +4439,7 @@ pub const Daemon = struct {
             var iit = self.incoming.iterator();
             while (iit.next()) |e| {
                 const rp = e.key_ptr.*;
-                if (rp.len <= from.len or !std.mem.startsWith(u8, rp, from) or rp[from.len] != '/') continue;
+                if (!pathUnderPrefix(rp, from)) continue;
                 old_paths.append(self.alloc, self.alloc.dupe(u8, rp) catch return) catch return;
             }
             for (old_paths.items) |rp| {
@@ -4019,73 +4462,77 @@ pub const Daemon = struct {
         };
         defer p.freeMove(&mv);
 
+        // A completing fetch cannot be retargeted through the staging
+        // machinery; remember the rename and finish it when its install
+        // result lands.  A directory rename waits for completing children.
+        if (!m.is_dir) {
+            if (self.incoming.getPtr(mv.path)) |inc| {
+                if (inc.completing) {
+                    if (self.retargetFetch(p, mv.path, m.path, m.ver)) {
+                        log(.info, "deferred rename {s} -> {s} v=({x},{d}) for completing fetch", .{
+                            mv.path, m.path, m.ver.origin, m.ver.seq,
+                        });
+                        return;
+                    }
+                }
+            }
+        } else if (self.hasCompletingUnder(mv.path)) {
+            if (self.deferDirectoryRename(p, mv.path, m.path, m.ver)) {
+                log(.info, "deferred rename {s} -> {s} v=({x},{d}) for completing child", .{
+                    mv.path, m.path, m.ver.origin, m.ver.seq,
+                });
+                return;
+            }
+        }
+
         const from_rec = self.cs.lookup(mv.path);
         if (from_rec == null) {
             if (!(p.state == .ready and self.retargetFetch(p, mv.path, m.path, m.ver)))
                 self.startFetchVer(p, m.path, m.ver);
             return;
         }
-        // Apply the rename locally (echo-suppressed both halves).
-        const abs_from = self.inst.absPath(mv.path) catch return;
-        defer self.alloc.free(abs_from);
-        const abs_to = self.inst.absPath(m.path) catch return;
-        defer self.alloc.free(abs_to);
-        // Echo markers: move_from checks absence (no hash needed);
-        // destination uses fileid/gen identity (O(1), no hash — a
-        // rename preserves inode identity).  auto_clear: a rename
-        // emits only MOVE_TO on the destination, no ATTRIB.
-        var fileid: u64 = 0;
-        var gen: u64 = 0;
-        var size: u64 = 0;
-        if (installer.statPath(abs_from)) |st| {
-            size = @intCast(@max(st.size, 0));
-            fileid = @intCast(st.ino);
-            gen = @intCast(st.gen);
-        } else |_| {}
-        self.jr.noteEcho(mv.path, .move_from, [_]u8{0} ** 32, 0) catch {};
-        if (fileid != 0) {
-            self.jr.noteEchoRename(m.path, size, fileid, gen) catch {};
-        } else {
-            self.jr.noteEcho(m.path, .install, [_]u8{0} ** 32, 0) catch {};
+        if (m.is_dir) {
+            self.applyDirRenameMove(p, mv.path, m.path, m.ver);
+            return;
         }
-        posix.rename(abs_from, abs_to) catch {
-            // From-path missing locally: retarget a pending fetch or fetch
-            // the destination instead.
-            self.jr.clearEcho(mv.path);
-            self.jr.clearEcho(m.path);
+
+        // File rename: a pending fetch for the old path carries content for
+        // the rename version, so the new path only gets a placeholder
+        // record at the old content version until the fetch lands.
+        const pending = self.incoming.contains(mv.path);
+        if (!self.renamePathWithEcho(mv.path, m.path)) {
             if (!(p.state == .ready and self.retargetFetch(p, mv.path, m.path, m.ver)))
                 self.startFetchVer(p, m.path, m.ver);
             return;
-        };
-
-        // Copy by value BEFORE any upsert: from_rec is a pointer into the
-        // hashmap's internal storage and may be invalidated if the map grows.
+        }
         var dst = from_rec.?.*;
-        dst.ver = m.ver;
+        if (!pending) dst.ver = m.ver;
         dst.state = .live;
-        if (installer.statPath(abs_to)) |st| {
-            dst.id = .{ .fsid = self.tree_fsid, .fileid = @intCast(st.ino), .gen = @intCast(st.gen) };
-            dst.size = @intCast(@max(st.size, 0));
-            dst.mtime_sec = @intCast(st.mtim.sec);
-            dst.mtime_nsec = @intCast(@max(st.mtim.nsec, 0));
+        if (self.inst.absPath(m.path)) |abs_to| {
+            defer self.alloc.free(abs_to);
+            if (installer.statPath(abs_to)) |st| {
+                dst.id = .{ .fsid = self.tree_fsid, .fileid = @intCast(st.ino), .gen = @intCast(st.gen) };
+                dst.size = @intCast(@max(st.size, 0));
+                dst.mtime_sec = @intCast(st.mtim.sec);
+                dst.mtime_nsec = @intCast(@max(st.mtim.nsec, 0));
+            } else |_| {}
         } else |_| {}
         self.cs.upsert(m.path, dst) catch {};
-        self.releaseWmHolds(m.path, m.ver);
-        // from_rec is now potentially dangling — use dst (stack copy).
+        if (!pending) self.releaseWmHolds(m.path, m.ver);
         var tomb = dst;
         tomb.state = .deleted;
         tomb.ver = m.ver;
         self.cs.upsert(mv.path, tomb) catch {};
-        self.releaseWmHolds(mv.path, m.ver);
-        if (!m.is_dir) _ = self.retargetFetch(p, mv.path, m.path, m.ver);
-        // Descendant records move with the dir (in-flight child installs
-        // retarget to the new path; missing content re-fetches there).
-        if (m.is_dir) self.renameSubtreeRecords(p, mv.path, m.path, m.ver);
-        // D37: content moved bytes-free; re-key the seed index with it.
-        if (m.is_dir)
-            self.rdcRenamePrefix(mv.path, m.path)
-        else if (dst.size >= self.rdc_min)
-            self.rdcRenamePath(mv.path, m.path);
+        if (pending) {
+            if (!self.retargetFetch(p, mv.path, m.path, m.ver)) {
+                log(.err, "rename {s} -> {s}: cannot retarget pending fetch", .{ mv.path, m.path });
+            }
+            self.releaseWmHolds(mv.path, m.ver);
+        } else {
+            self.releaseWmHolds(mv.path, m.ver);
+            _ = self.retargetFetch(p, mv.path, m.path, m.ver);
+        }
+        if (dst.size >= self.rdc_min) self.rdcRenamePath(mv.path, m.path);
         log(.info, "applied rename {s} -> {s} v=({x},{d})", .{ mv.path, m.path, m.ver.origin, m.ver.seq });
     }
 
@@ -4169,13 +4616,17 @@ pub const Daemon = struct {
     fn checkFetchDeadlines(self: *Daemon, now: i64) void {
         self.processRetries(now);
 
-        // Peer silent: active fetches and no bytes of any kind arrived for
-        // fetch_timeout_ms.
+        // Peer silent: the peer owes an answer (requested bytes outstanding
+        // or a manifest pending) and no bytes of any kind arrived for
+        // fetch_timeout_ms since max(last received byte, owed start).
         var silent: std.ArrayList(*Peer) = .empty;
         defer silent.deinit(self.alloc);
         for (self.peers.items) |p| {
-            if (p.state == .ready and p.active_fetches.items.len > 0 and
-                now - p.last_rx_ms >= fetch_timeout_ms)
+            if (p.state != .ready) continue;
+            self.refreshPeerOwed(p, now);
+            if (p.owed_since_ms == 0) continue;
+            const owed_from = @max(p.last_rx_ms, p.owed_since_ms);
+            if (now - owed_from >= fetch_timeout_ms)
                 silent.append(self.alloc, p) catch break;
         }
         for (silent.items) |p| {
@@ -4473,10 +4924,11 @@ pub const Daemon = struct {
                 var have_fetch = false;
                 if (self.incoming.get(m.path)) |inc| {
                     switch (contentset.relate(m.ver, inc.ver)) {
-                        .same, .older, .conflict_stored_wins => {
+                        .same => {
                             have_fetch = true;
                             self.noteFetchDemand(p, m.path);
                         },
+                        .older, .conflict_stored_wins => have_fetch = true,
                         else => {},
                     }
                 }
@@ -4656,6 +5108,7 @@ pub const Daemon = struct {
         // keepalives.  No full RESYNC on a fetch failure.
         if (self.activation_work) self.activateAll();
         self.checkFetchDeadlines(now);
+        self.flushDeferredRenames();
         self.sendManifestHeartbeats(now);
 
         // Ring-seq checkpoint (USN analog resume point).
@@ -6106,6 +6559,7 @@ test "slow peer waits longer than 30s without abort; silence and starvation fail
 
     // Peer silent: no bytes of any kind for 30s drops and retries s2.
     p.last_rx_ms = now - fetch_timeout_ms - 1;
+    p.owed_since_ms = now - fetch_timeout_ms - 1;
     b.d.checkFetchDeadlines(now);
     try testing.expect(p.state == .closed);
     try testing.expect(b.d.incoming.get("s2") != null);
@@ -6575,4 +7029,546 @@ test "queued and active fetches survive a peer disconnect" {
     try testing.expect(b.d.incoming.getPtr("d-0").?.queue_node != none_u32);
     try testing.expect(!b.d.incoming.getPtr("d-128").?.active);
     try testing.expect(b.d.incoming.getPtr("d-128").?.queue_node != none_u32);
+}
+
+// ---- review follow-up tests ----
+
+fn finishTestInstalls(node: *TestNode) void {
+    while (node.d.comp.popJob()) |job| switch (job) {
+        .complete => |j| {
+            var jj = j;
+            var err0: ?anyerror = null;
+            if (node.d.inst.finishComplete(&jj)) |_| {} else |e| err0 = e;
+            node.d.comp.pushResult(.{ .complete = .{ .job = jj, .err = err0 } });
+        },
+        else => {},
+    };
+    node.d.drainCompletions();
+}
+
+test "review: failed fetch retry delay grows with progress and resets on a new version" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const data = [_]u8{0x5a} ** 4096;
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&data, &sha, .{});
+    const ver = contentset.Version{ .origin = p.node_id, .seq = 1 };
+    const delays = [_]i64{ 1000, 2000, 4000, 8000, 16000, 30000, 30000 };
+
+    b.d.startFetch(p, "bad.bin", ver, data.len, sha, 0o644, 0, 0);
+    for (delays) |want| {
+        const inc = b.d.incoming.getPtr("bad.bin") orelse return error.MissingFetch;
+        try testing.expect(inc.active);
+        b.d.onFetchData(p, .{ .ver = ver, .offset = 0, .path = "bad.bin", .data = data[0..1024] });
+        const before = peer_mod.nowMs();
+        b.d.failFetch("bad.bin", p.node_id, "install failed");
+        const failed = b.d.incoming.getPtr("bad.bin") orelse return error.MissingFailedFetch;
+        const got = failed.retry_at_ms - before;
+        try testing.expect(got >= want - 5 and got <= want + 500);
+        const at = failed.retry_at_ms;
+        b.d.processRetries(at);
+        try testing.expect(b.d.incoming.getPtr("bad.bin").?.active);
+    }
+
+    const ver2 = contentset.Version{ .origin = p.node_id, .seq = 2 };
+    b.d.startFetch(p, "bad.bin", ver2, data.len, sha, 0o644, 0, 0);
+    try testing.expect(b.d.incoming.getPtr("bad.bin").?.active);
+    b.d.onFetchData(p, .{ .ver = ver2, .offset = 0, .path = "bad.bin", .data = data[0..1024] });
+    const before2 = peer_mod.nowMs();
+    b.d.failFetch("bad.bin", p.node_id, "install failed");
+    const failed2 = b.d.incoming.getPtr("bad.bin") orelse return error.MissingFailedFetch2;
+    const got2 = failed2.retry_at_ms - before2;
+    try testing.expect(got2 >= 995 and got2 <= 1500);
+}
+
+test "REVIEW a fetch copying local chunks does not make its peer silent" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const p = readyPeerOf(b);
+    b.d.rdc_enabled = true;
+    b.d.rdc_min = 64 * 1024;
+    const ver = contentset.Version{ .origin = p.node_id, .seq = 10 };
+    b.d.startFetch(p, "copy.bin", ver, 128 * 1024, [_]u8{0x55} ** 32, 0o644, 0, 0);
+    const inc = b.d.incoming.getPtr("copy.bin") orelse return error.MissingFetch;
+    const rs = &(inc.rdc orelse return error.MissingRdc);
+    // Manifest complete, every chunk is with the local copy worker, and the
+    // worker reported progress just now.  The peer owes nothing.
+    try rs.segs.append(b.d.alloc, .{ .state = .copy_wait, .off = 0, .len = 128 * 1024, .hash = [_]u8{1} ** rdc.hash_len });
+    rs.manifest_cursor = 128 * 1024;
+    rs.manifest_done = true;
+    const now = peer_mod.nowMs();
+    b.d.noteFetchProgress(p, inc);
+    p.last_rx_ms = now - fetch_timeout_ms - 1;
+    b.d.checkFetchDeadlines(now);
+    try testing.expect(p.state == .ready);
+}
+
+test "review: peer silence waits from the moment the peer owes an answer" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    const p = readyPeerOf(b);
+    b.d.rdc_enabled = true;
+    b.d.rdc_min = 64 * 1024;
+    const ver = contentset.Version{ .origin = p.node_id, .seq = 11 };
+    b.d.startFetch(p, "copy2.bin", ver, 128 * 1024, [_]u8{0x56} ** 32, 0o644, 0, 0);
+    const inc = b.d.incoming.getPtr("copy2.bin") orelse return error.MissingFetch;
+    const rs = &(inc.rdc orelse return error.MissingRdc);
+    try rs.segs.append(b.d.alloc, .{ .state = .copy_wait, .off = 0, .len = 128 * 1024, .hash = [_]u8{2} ** rdc.hash_len });
+    rs.manifest_cursor = 128 * 1024;
+    rs.manifest_done = true;
+    const now = peer_mod.nowMs();
+    b.d.noteFetchProgress(p, inc);
+    p.last_rx_ms = now - fetch_timeout_ms - 5000;
+
+    // Isolate nextTimeout from unrelated remote-move and reconnect timers.
+    for (b.d.peers.items) |q| {
+        var move_it = q.moves.iterator();
+        while (move_it.next()) |e| q.alloc.free(e.value_ptr.path);
+        q.moves.clearRetainingCapacity();
+        q.next_retry_ms = std.math.maxInt(i64);
+    }
+
+    // No pending answer: not silent, and nextTimeout does not count the old
+    // received-byte stamp as an expiry.
+    b.d.checkFetchDeadlines(now);
+    try testing.expect(p.state == .ready);
+    const nt0 = b.d.nextTimeout(now);
+    try testing.expect(nt0 >= 1000);
+
+    // A literal request after the long local copy makes the peer owe an
+    // answer now; the silence window starts now, not at last_rx_ms.
+    try rs.lit_plan.append(b.d.alloc, .{ .off = 0, .end = 4096, .next = 0 });
+    const issued = b.d.issueNextChunk(p, inc, "copy2.bin", 4096);
+    try testing.expectEqual(@as(u64, 4096), issued);
+    const t2 = peer_mod.nowMs();
+    b.d.checkFetchDeadlines(t2 + 1000);
+    try testing.expect(p.state == .ready);
+    const nt = b.d.nextTimeout(t2 + fetch_timeout_ms - 1000);
+    try testing.expect(nt >= 500 and nt <= 1500);
+    b.d.checkFetchDeadlines(t2 + fetch_timeout_ms + 1000);
+    try testing.expect(p.state == .closed);
+}
+
+test "review: older announce does not reset fetch demand or backoff" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x57} ** 32;
+    const newer = contentset.Version{ .origin = p.node_id, .seq = 20 };
+    const older = contentset.Version{ .origin = p.node_id, .seq = 10 };
+    b.d.startFetch(p, "older-ann.bin", newer, 4096, sha, 0o644, 0, 0);
+    b.d.failFetch("older-ann.bin", p.node_id, "test");
+    const before = b.d.incoming.getPtr("older-ann.bin").?;
+    try testing.expect(!before.active);
+    try testing.expect(before.retry_index != none_u32);
+    const tried_n = before.tried_n;
+    const retry_at = before.retry_at_ms;
+    const backoff = before.retry_backoff_ms;
+    const retries = before.retries;
+    const hint = before.hint_id;
+
+    b.d.onAnnounce(p, .{
+        .ver = older,
+        .is_dir = false,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "older-ann.bin",
+        .sha256 = sha,
+    });
+    const after = b.d.incoming.getPtr("older-ann.bin") orelse return error.MissingFetch;
+    try testing.expect(!after.active);
+    try testing.expect(after.retry_index != none_u32);
+    try testing.expectEqual(tried_n, after.tried_n);
+    try testing.expectEqual(retry_at, after.retry_at_ms);
+    try testing.expectEqual(backoff, after.retry_backoff_ms);
+    try testing.expectEqual(retries, after.retries);
+    try testing.expectEqual(hint, after.hint_id);
+}
+
+test "review: losing resync entries do not reset fetch demand or backoff" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x58} ** 32;
+
+    // Older entry for the same origin while a newer fetch is armed.
+    const newer = contentset.Version{ .origin = p.node_id, .seq = 20 };
+    const older = contentset.Version{ .origin = p.node_id, .seq = 10 };
+    b.d.startFetch(p, "older-res.bin", newer, 4096, sha, 0o644, 0, 0);
+    b.d.failFetch("older-res.bin", p.node_id, "test");
+    const ob = b.d.incoming.getPtr("older-res.bin").?;
+    const otried = ob.tried_n;
+    const oretry = ob.retry_at_ms;
+    const obackoff = ob.retry_backoff_ms;
+    const ohint = ob.hint_id;
+    b.d.onResyncEntry(p, .{
+        .ver = older,
+        .is_dir = false,
+        .state = .live,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "older-res.bin",
+        .sha256 = sha,
+        .jseq = 7,
+    });
+    const oa = b.d.incoming.getPtr("older-res.bin") orelse return error.MissingFetch;
+    try testing.expect(!oa.active);
+    try testing.expect(oa.retry_index != none_u32);
+    try testing.expectEqual(otried, oa.tried_n);
+    try testing.expectEqual(oretry, oa.retry_at_ms);
+    try testing.expectEqual(obackoff, oa.retry_backoff_ms);
+    try testing.expectEqual(ohint, oa.hint_id);
+
+    // Losing conflict entry (stored/in-flight fetch has higher version).
+    const fetch_ver = contentset.Version{ .origin = 0x2000, .seq = 20 };
+    const lose_ver = contentset.Version{ .origin = 0x1000, .seq = 10 };
+    try testing.expect(contentset.relate(lose_ver, fetch_ver) == .conflict_stored_wins);
+    b.d.startFetch(p, "lose-res.bin", fetch_ver, 4096, sha, 0o644, 0, 0);
+    b.d.failFetch("lose-res.bin", p.node_id, "test");
+    const lb = b.d.incoming.getPtr("lose-res.bin").?;
+    const ltried = lb.tried_n;
+    const lretry = lb.retry_at_ms;
+    const lbackoff = lb.retry_backoff_ms;
+    const lhint = lb.hint_id;
+    b.d.onResyncEntry(p, .{
+        .ver = lose_ver,
+        .is_dir = false,
+        .state = .live,
+        .mode = 0o644,
+        .size = 4096,
+        .mtime_sec = 0,
+        .mtime_nsec = 0,
+        .path = "lose-res.bin",
+        .sha256 = sha,
+        .jseq = 8,
+    });
+    const la = b.d.incoming.getPtr("lose-res.bin") orelse return error.MissingFetch;
+    try testing.expect(!la.active);
+    try testing.expect(la.retry_index != none_u32);
+    try testing.expectEqual(ltried, la.tried_n);
+    try testing.expectEqual(lretry, la.retry_at_ms);
+    try testing.expectEqual(lbackoff, la.retry_backoff_ms);
+    try testing.expectEqual(lhint, la.hint_id);
+}
+
+test "review: late fetch data after restart is ignored, before restart still fails" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const data = [_]u8{'z'} ** 4096;
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&data, &sha, .{});
+    const ver = contentset.Version{ .origin = p.node_id, .seq = 1 };
+
+    // Not restarted: an out-of-order chunk is still a fetch failure.
+    b.d.startFetch(p, "fresh-late.bin", ver, data.len, sha, 0o644, 0, 0);
+    try testing.expect(b.d.incoming.getPtr("fresh-late.bin").?.active);
+    b.d.onFetchData(p, .{ .ver = ver, .offset = 1024, .path = "fresh-late.bin", .data = "junk" });
+    try testing.expect(!b.d.incoming.getPtr("fresh-late.bin").?.active);
+
+    // Restarted same version: a late chunk from the old attempt is ignored.
+    b.d.startFetch(p, "restart-late.bin", ver, data.len, sha, 0o644, 0, 0);
+    b.d.failFetch("restart-late.bin", p.node_id, "restart");
+    const at = b.d.incoming.getPtr("restart-late.bin").?.retry_at_ms;
+    b.d.checkFetchDeadlines(at);
+    const inc = b.d.incoming.getPtr("restart-late.bin") orelse return error.MissingFetch;
+    try testing.expect(inc.active);
+    try testing.expect(inc.restarted);
+    b.d.onFetchData(p, .{ .ver = ver, .offset = 1024, .path = "restart-late.bin", .data = "junk" });
+    const after = b.d.incoming.getPtr("restart-late.bin") orelse return error.LostFetch;
+    try testing.expect(after.active);
+    try testing.expectEqual(@as(u64, 0), b.d.inst.fetchOffset("restart-late.bin"));
+
+    // The current attempt's in-order data still lands.
+    b.d.onFetchData(p, .{ .ver = ver, .offset = 0, .path = "restart-late.bin", .data = &data });
+    try testing.expect(b.d.incoming.getPtr("restart-late.bin").?.completing);
+}
+
+test "review: late rdc literal after restart is ignored, before restart still fails" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = true;
+    b.d.rdc_min = 64 * 1024;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x59} ** 32;
+    const size: u64 = 128 * 1024;
+    const ver = contentset.Version{ .origin = p.node_id, .seq = 1 };
+
+    // Not restarted: an unsolicited literal still fails the fetch.
+    b.d.startFetch(p, "rdc-fresh.bin", ver, size, sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = ver, .offset = 0, .path = "rdc-fresh.bin", .data = "x" });
+    try testing.expect(!b.d.incoming.getPtr("rdc-fresh.bin").?.active);
+
+    // Not restarted: a literal desync still fails the fetch.
+    b.d.startFetch(p, "rdc-desync.bin", ver, size, sha, 0o644, 0, 0);
+    {
+        const inc = b.d.incoming.getPtr("rdc-desync.bin").?;
+        try inc.rdc.?.lit_out.append(b.d.alloc, .{ .off = 0, .len = 64 });
+    }
+    b.d.onFetchData(p, .{ .ver = ver, .offset = 10, .path = "rdc-desync.bin", .data = "x" });
+    try testing.expect(!b.d.incoming.getPtr("rdc-desync.bin").?.active);
+
+    // Restarted same version: a late literal mismatch is ignored.
+    b.d.startFetch(p, "rdc-late.bin", ver, size, sha, 0o644, 0, 0);
+    b.d.failFetch("rdc-late.bin", p.node_id, "restart");
+    const at = b.d.incoming.getPtr("rdc-late.bin").?.retry_at_ms;
+    b.d.checkFetchDeadlines(at);
+    const inc = b.d.incoming.getPtr("rdc-late.bin") orelse return error.MissingFetch;
+    try testing.expect(inc.active);
+    try testing.expect(inc.rdc != null);
+    try testing.expect(inc.rdc.?.restarted);
+    try inc.rdc.?.lit_out.append(b.d.alloc, .{ .off = 0, .len = 64 });
+    b.d.onFetchData(p, .{ .ver = ver, .offset = 10, .path = "rdc-late.bin", .data = "x" });
+    const after = b.d.incoming.getPtr("rdc-late.bin") orelse return error.LostFetch;
+    try testing.expect(after.active);
+    try testing.expectEqual(@as(usize, 1), after.rdc.?.lit_out.items.len);
+}
+
+test "review: failed activation arms a retry instead of losing the fetch" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sha = [_]u8{0x5b} ** 32;
+    var name_buf: [32]u8 = undefined;
+    for (0..max_active_fetches_per_peer) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "fill-{d}", .{i});
+        b.d.startFetch(p, name, .{ .origin = p.node_id, .seq = @intCast(i + 1) }, 64, sha, 0o644, 0, 0);
+    }
+    b.d.startFetch(p, "lost.bin", .{ .origin = p.node_id, .seq = 500 }, 64, sha, 0o644, 0, 0);
+    const inc = b.d.incoming.getPtr("lost.bin") orelse return error.MissingFetch;
+    try testing.expect(!inc.active);
+    try testing.expect(inc.queue_node != none_u32);
+    // Simulate the queue pop right before activateFetch fails (peer full or
+    // allocation failure): the fetch must be left armed for retry.
+    b.d.removeQueueNodeRaw(inc.queue_node);
+    inc.queue_node = none_u32;
+    const ok = b.d.activateFetch(p, inc, "lost.bin");
+    try testing.expect(!ok);
+    const after = b.d.incoming.getPtr("lost.bin") orelse return error.LostFetch;
+    try testing.expect(!after.active);
+    try testing.expect(after.retry_index != none_u32 or after.queue_node != none_u32);
+}
+
+const RenameFetchCase = enum { queued, active, completing };
+
+fn runRenameFetchCase(case: RenameFetchCase, is_dir: bool) !void {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sender = p.node_id;
+    const old_data = "old-content-0123456789";
+    const new_data = "new-content-abcdefghijklmnopqrstuvwxyz";
+    var old_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(old_data, &old_sha, .{});
+    var new_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(new_data, &new_sha, .{});
+    const dir_ver = contentset.Version{ .origin = sender, .seq = 1 };
+    const old_ver = contentset.Version{ .origin = sender, .seq = 2 };
+    const new_ver = contentset.Version{ .origin = sender, .seq = 3 };
+    const ren_ver = contentset.Version{ .origin = sender, .seq = 4 };
+    const old_path = if (is_dir) "d/f" else "r1";
+    const new_path = if (is_dir) "d2/f" else "r2";
+    const mv_from = if (is_dir) "d" else "r1";
+    const mv_to = if (is_dir) "d2" else "r2";
+
+    if (is_dir) {
+        try b.tmp.dir.makePath("tree/d");
+        try b.tmp.dir.writeFile(.{ .sub_path = "tree/d/f", .data = old_data });
+        b.d.upsertFromWire("d", dir_ver, true, 0o755, 0, 0, 0, [_]u8{0} ** 32);
+    } else {
+        try b.tmp.dir.writeFile(.{ .sub_path = "tree/r1", .data = old_data });
+    }
+    b.d.upsertFromWire(old_path, old_ver, false, 0o644, old_data.len, 0, 0, old_sha);
+    const stored = b.d.cs.lookup(new_path);
+    try testing.expect(stored == null);
+
+    var name_buf: [32]u8 = undefined;
+    if (case == .queued) {
+        for (0..max_active_fetches_per_peer) |i| {
+            const name = try std.fmt.bufPrint(&name_buf, "fill-{d}", .{i});
+            b.d.startFetch(p, name, .{ .origin = sender, .seq = @intCast(100 + i) }, 64, [_]u8{0x77} ** 32, 0o644, 0, 0);
+        }
+    }
+    b.d.startFetch(p, old_path, new_ver, new_data.len, new_sha, 0o644, 0, 0);
+    const old_inc = b.d.incoming.getPtr(old_path) orelse return error.MissingFetch;
+    if (case == .queued) {
+        try testing.expect(!old_inc.active);
+        try testing.expect(old_inc.queue_node != none_u32);
+    } else {
+        try testing.expect(old_inc.active);
+        if (case == .completing) {
+            b.d.onFetchData(p, .{ .ver = new_ver, .offset = 0, .path = old_path, .data = new_data });
+            try testing.expect(b.d.incoming.getPtr(old_path).?.completing);
+        }
+    }
+
+    try p.noteRemoteMove(42, mv_from, ren_ver, is_dir, peer_mod.nowMs());
+    b.d.onMoveTo(p, .{ .ver = ren_ver, .is_dir = is_dir, .cookie = 42, .path = mv_to });
+
+    // The watermark hold must follow the rename while the new content is
+    // still pending.
+    try testing.expect(p.wm_holds.get(new_path) != null);
+
+    if (case == .queued) {
+        b.d.abortIncoming("fill-0");
+        const moved = b.d.incoming.getPtr(new_path) orelse return error.MissingRetargetedFetch;
+        try testing.expect(moved.active);
+    }
+    if (case != .completing) {
+        const moved = b.d.incoming.getPtr(new_path) orelse return error.MissingRetargetedFetch;
+        try testing.expect(moved.active);
+        b.d.onFetchData(p, .{ .ver = ren_ver, .offset = 0, .path = new_path, .data = new_data });
+        const completing = b.d.incoming.getPtr(new_path) orelse return error.MissingCompletingFetch;
+        try testing.expect(completing.completing);
+    }
+
+    finishTestInstalls(b);
+
+    const new_abs = try b.d.inst.absPath(new_path);
+    defer b.d.alloc.free(new_abs);
+    const got = try std.fs.cwd().readFileAlloc(testing.allocator, new_abs, 1 << 20);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, new_data, got);
+    const old_abs = try b.d.inst.absPath(old_path);
+    defer b.d.alloc.free(old_abs);
+    try testing.expectError(error.FileNotFound, installer.statPath(old_abs));
+    if (is_dir) {
+        const old_dir_abs = try b.d.inst.absPath(mv_from);
+        defer b.d.alloc.free(old_dir_abs);
+        try testing.expectError(error.FileNotFound, installer.statPath(old_dir_abs));
+    }
+    const rec = b.d.cs.lookup(new_path) orelse return error.MissingNewRecord;
+    try testing.expect(rec.state == .live and !rec.is_dir);
+    try testing.expectEqualSlices(u8, &new_sha, &rec.sha256);
+    try testing.expect(rec.ver.eql(ren_ver));
+    const old_rec = b.d.cs.lookup(old_path) orelse return error.MissingOldRecord;
+    try testing.expect(old_rec.state == .deleted);
+    try testing.expect(p.wm_holds.get(new_path) == null);
+}
+
+test "review: file rename while queued lands new content at new name" {
+    try runRenameFetchCase(.queued, false);
+}
+
+test "review: file rename while active lands new content at new name" {
+    try runRenameFetchCase(.active, false);
+}
+
+test "review: file rename while completing lands new content at new name" {
+    try runRenameFetchCase(.completing, false);
+}
+
+test "review: directory rename with queued child lands new content at new name" {
+    try runRenameFetchCase(.queued, true);
+}
+
+test "review: directory rename with active child lands new content at new name" {
+    try runRenameFetchCase(.active, true);
+}
+
+test "review: directory rename with completing child lands new content at new name" {
+    try runRenameFetchCase(.completing, true);
+}
+
+test "review: completing rename install failure retries under the new name" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sender = p.node_id;
+    const old_data = "old-rename-retry-content";
+    const new_data = "new-rename-retry-content";
+    var old_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(old_data, &old_sha, .{});
+    var new_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(new_data, &new_sha, .{});
+    const old_ver = contentset.Version{ .origin = sender, .seq = 1 };
+    const new_ver = contentset.Version{ .origin = sender, .seq = 2 };
+    const ren_ver = contentset.Version{ .origin = sender, .seq = 3 };
+    try b.tmp.dir.writeFile(.{ .sub_path = "tree/r1", .data = old_data });
+    b.d.upsertFromWire("r1", old_ver, false, 0o644, old_data.len, 0, 0, old_sha);
+    b.d.startFetch(p, "r1", new_ver, new_data.len, new_sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = new_ver, .offset = 0, .path = "r1", .data = new_data });
+    try testing.expect(b.d.incoming.getPtr("r1").?.completing);
+    try p.noteRemoteMove(77, "r1", ren_ver, false, peer_mod.nowMs());
+    b.d.onMoveTo(p, .{ .ver = ren_ver, .is_dir = false, .cookie = 77, .path = "r2" });
+    try testing.expect(p.wm_holds.get("r2") != null);
+
+    const popped = b.d.comp.popJob() orelse return error.NoJob;
+    switch (popped) {
+        .complete => |j| {
+            posix.close(j.fd);
+            var scratch: [4096]u8 = undefined;
+            if (b.d.inst.stagingPath(&scratch, j.path, j.ver)) |sp| {
+                std.fs.cwd().deleteFile(sp) catch {};
+            } else |_| {}
+            b.d.comp.pushResult(.{ .complete = .{ .job = j, .err = error.InputOutput } });
+        },
+        else => return error.UnexpectedJob,
+    }
+    b.d.drainCompletions();
+    const failed = b.d.incoming.getPtr("r2") orelse return error.MissingRetry;
+    try testing.expect(failed.ver.eql(ren_ver));
+    try testing.expect(!failed.active);
+    try testing.expect(failed.retry_index != none_u32);
+    try testing.expect(p.wm_holds.get("r2") != null);
+    const at = failed.retry_at_ms;
+    b.d.processRetries(at);
+    try testing.expect(b.d.incoming.getPtr("r2").?.active);
+    b.d.onFetchData(p, .{ .ver = ren_ver, .offset = 0, .path = "r2", .data = new_data });
+    try testing.expect(b.d.incoming.getPtr("r2").?.completing);
+    finishTestInstalls(b);
+    const r2_abs = try b.d.inst.absPath("r2");
+    defer b.d.alloc.free(r2_abs);
+    const got = try std.fs.cwd().readFileAlloc(testing.allocator, r2_abs, 1 << 20);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, new_data, got);
+    const r1_abs = try b.d.inst.absPath("r1");
+    defer b.d.alloc.free(r1_abs);
+    try testing.expectError(error.FileNotFound, installer.statPath(r1_abs));
+    const rec = b.d.cs.lookup("r2") orelse return error.MissingNewRecord;
+    try testing.expect(rec.ver.eql(ren_ver));
+    try testing.expectEqualSlices(u8, &new_sha, &rec.sha256);
+    try testing.expect(p.wm_holds.get("r2") == null);
 }

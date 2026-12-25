@@ -113,9 +113,12 @@ entry; every member additionally rewrites each live descendant's record
 to the new path under the rename's version (identically on all nodes, so
 no per-child wire traffic is needed), tombstones the old paths, and —
 receiver side only — retargets in-flight child installs and re-fetches
-bytes that never landed. Because the sender's translation is itself
-journaled, diff streams carry the child rows: an offline joiner fetches
-`new/child`, never a NACK'd `old/child`.
+bytes that never landed. A child whose new content is still being
+installed keeps a placeholder old-version record at the new path until
+the retargeted fetch lands at the rename version; its watermark hold
+follows the rename and is released only after that install. Because the
+sender's translation is itself journaled, diff streams carry the child
+rows: an offline joiner fetches `new/child`, never a NACK'd `old/child`.
 
 Contiguity is the soundness argument and it is why this mode cannot
 repeat the vector catastrophe: journal seqs are per-sender monotonic and
@@ -306,11 +309,15 @@ for the path has the same version) or when the announcing peer failed or
 is gone. Tried-sources are tracked per fetch so fallback never loops.
 When no usable source has capacity or every ready peer has been tried,
 the fetch stays queued or retries with a growing capped delay (1 s
-doubling to 30 s) without a reconnect. `stale` (the record moved on at
+doubling to 30 s) without a reconnect. The delay grows across failed
+attempts of the same version even when each attempt received chunks; a
+new version starts at 1 s. `stale` (the record moved on at
 the source) also retries; the NACKer re-ANNOUNCEs the fresh version,
 which replaces the queued attempt. A NACK whose version or source does
 not match the current attempt is ignored (superseded attempts must not
-kill a fresh fetch). The retry keeps its resync watermark hold until the
+kill a fresh fetch). Only an ANNOUNCE/RESYNC_ENTRY for the same version
+counts as fresh demand; older or losing entries do not clear the tried
+list or retry delay. The retry keeps its resync watermark hold until the
 record applies, so the persisted watermark advances only when the fetch
 actually lands.
 
@@ -327,8 +334,14 @@ of `max(chunk_size, fetch_window)`. Requests are issued round-robin
 across active fetches with a fair per-fetch share; a large fetch cannot
 starve a small one, and many small fetches run in parallel.
 
-Peer silence means active fetches and no bytes of any kind arrived from
-the peer for 30 s: the peer is dropped and its active fetches retried.
+Peer silence means the peer owes a fetch answer (requested bytes
+outstanding or a manifest pending) and no bytes of any kind arrived for
+30 s, counted from the later of the last received byte and the moment
+the peer began to owe an answer: the peer is dropped and its active
+fetches retried. A fetch whose manifest is complete and whose chunks are
+all with the local copy worker owes the peer nothing, so a long local
+copy never drops a healthy peer; the first request after that copy
+starts a fresh 30 s window. `nextTimeout` follows the same rule.
 A single fetch with an answer queued at the peer (outstanding data or a
 pending manifest) fails only when both hold: 30 s passed without its own
 progress or manifest heartbeat, AND the peer delivered more bytes of any
@@ -336,12 +349,18 @@ kind since the request/last progress than can be queued ahead of its
 answer. A fetch merely waiting for peer budget or a free active slot has
 no answer queued and is not failed by this rule. The sender queue is
 capped at `wbuf_cap`, so `wbuf_cap` plus one maximum frame is a safe
-bound, including for asynchronously cut manifests. A failed or stalled
-fetch never triggers a full-mesh RESYNC;
+bound, including for asynchronously cut manifests. Late FETCH_DATA from
+an earlier attempt of the same version is ignored when the fetch
+restarted, just like late manifest frames; malformed or out-of-order data
+on a non-restarted attempt still fails it. A failed or stalled fetch
+never triggers a full-mesh RESYNC;
 it tries an allowed alternate source, then retries on the capped backoff
-without reconnect. Renames retarget a queued or active fetch to the new
-path. `brfs_fetch_queued` and `brfs_fetch_active` report the scheduler
-queues.
+without reconnect. Renames retarget queued, active and completing
+fetches to the new path; a completing install lands under the new name,
+and the new path is not recorded at the rename version while its bytes
+are still the old content. A failed activation after leaving the queue
+arms a retry instead of losing the fetch. `brfs_fetch_queued` and
+`brfs_fetch_active` report the scheduler queues.
 
 ## Ordering
 

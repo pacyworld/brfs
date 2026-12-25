@@ -457,12 +457,16 @@ pairs. All ops idempotent. See docs/protocol.md.
   at most 128 active fetches, per-source FIFOs with O(1) activation and a
   retry heap ordered by deadline, source selection preferring the
   announcing peer (alternates only when a known holder or the announcer
-  failed/gone), peer silence on missing bytes of any kind, single-fetch
+  failed/gone), peer silence on missing bytes of any kind while the peer
+  owes an answer (from max(last byte, obligation start)), single-fetch
   stall bound at the sender wbuf cap plus one maximum frame, sender 5 s
   empty-MANIFEST heartbeat, cut-failure NACK, and tolerant duplicate or
-  restarted manifest frames with malformed frames still dropping. Single
-  stalled fetches never trigger a full mesh RESYNC; retries happen
-  without reconnect and watermark holds remain until the fetch applies.
+  restarted manifest/fetch-data frames with malformed frames still
+  dropping. Single stalled fetches never trigger a full mesh RESYNC;
+  retries happen without reconnect, grow to the 30 s cap across failed
+  attempts of the same version, and watermark holds remain until the
+  fetch applies. Renames retarget queued/active/completing fetches and
+  leave the new path at the old content version until new bytes land.
   New gauges: brfs_fetch_queued, brfs_fetch_active. Rig coverage:
   tests/vm/t-slow-link.sh and tests/vm/t-fetch-throughput.sh.
 - **Code-review backlog landings 2026-08-28** (gaps #7/#10/#11/#14/#15/
