@@ -84,7 +84,7 @@ if [ "$transport" = mtls ]; then
 	done
 else
 	for ip in $A $B $C; do
-		[ "$(CTL $ip "logcount NO ENCRYPTION")" -ge 1 ] || fail "P1 $ip: no plaintext warning"
+		[ "$(CTL $ip "logcount PLAINTEXT BUILD")" -ge 1 ] || fail "P1 $ip: no plaintext warning"
 	done
 	[ $fails -eq 0 ] && ok "P1 plaintext build warns at startup"
 fi
