@@ -18,10 +18,21 @@ ssh -MNf -o BatchMode=yes -o ConnectTimeout=60 \
 trap 'ssh -O exit -o ControlPath=$CTLM-$A admin@$A 2>/dev/null' EXIT
 
 note() { echo "== $*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+module_loaded() { $SSH admin@$A "kldstat -q -n brfs.ko" >/dev/null 2>&1; }
 
 # Guest-side bench driver (avoids nested quoting): builds bench.c if
 # needed, creates the tree if missing, then runs one arm.
-$SSH admin@$A "doas sh -c 'pkill -x brfsd 2>/dev/null; kldunload brfs 2>/dev/null; true'"
+$SSH admin@$A "doas pkill -x brfsd 2>/dev/null || true"
+i=0
+while $SSH admin@$A "pgrep -x brfsd >/dev/null 2>&1"; do
+	i=$((i + 1))
+	[ $i -lt 100 ] || fail "brfsd did not exit before arm 0"
+	sleep 0.1
+done
+if module_loaded; then
+	$SSH admin@$A "doas kldunload brfs" || fail "could not unload brfs before arm 0"
+fi
 
 note "setup: bench tool + $NFILES-file tree (kmod unloaded)"
 scp -o BatchMode=yes -o ControlPath=$CTLM-$A \
@@ -41,10 +52,13 @@ run_arm() { # run_arm <label>; prints find/bench times
 }
 
 note "arm 0: kmod unloaded"
+module_loaded && fail "brfs module still loaded before arm 0"
 run_arm "unloaded"
 
 note "arm 1: kmod loaded + watching"
-$SSH admin@$A "doas sh -c 'kldload /tmp/kmod/brfs.ko && /tmp/brfs-devtest add $BENCH && /tmp/brfs-devtest add /data/replicated'"
+$SSH admin@$A "doas sh -c 'kldload /tmp/kmod/brfs.ko && /tmp/brfs-devtest add $BENCH && /tmp/brfs-devtest add /data/replicated'" \
+	|| fail "could not load and watch with the brfs module for arm 1"
+module_loaded || fail "brfs module not loaded for arm 1"
 run_arm "loaded+watching"
 
 note "teardown"
