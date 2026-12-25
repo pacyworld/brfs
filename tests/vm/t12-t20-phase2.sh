@@ -413,10 +413,25 @@ want=$(sha_on $C $TREE/t18-skew2.txt)
 wait_file $A t18-skew2.txt "$want" 30 || { t18_ok=0; fail "T18 C->A with future clock"; }
 wait_file $B t18-skew2.txt "$want" 30 || { t18_ok=0; fail "T18 C->B with future clock"; }
 
-# Restore clocks via ntpdate or by syncing from the host's time
-host_time=$(date +%Y%m%d%H%M.%S)
+# Restore clocks via ntpdate or by syncing from the host's UTC time, then verify
+host_time=$(date -u +%Y%m%d%H%M.%S)
 for ip in $B $C; do
-	R "$ip" "doas ntpdate -s pool.ntp.org 2>/dev/null || doas date $host_time" || true
+	R "$ip" "doas ntpdate -s pool.ntp.org 2>/dev/null || doas date -u $host_time" || true
+done
+host_epoch=$(date -u +%s)
+for ip in $B $C; do
+	guest_epoch=$(R "$ip" "date -u +%s" | tr -d ' \r\n')
+	case "$guest_epoch" in
+	''|*[!0-9]*)
+		t18_ok=0; fail "T18 clock check on $ip: invalid time '$guest_epoch'"
+		continue
+		;;
+	esac
+	skew=$((guest_epoch - host_epoch))
+	[ $skew -lt 0 ] && skew=$((0 - skew))
+	if [ $skew -gt 60 ]; then
+		t18_ok=0; fail "T18 clock on $ip off by ${skew}s after restore (guest=$guest_epoch host=$host_epoch)"
+	fi
 done
 
 [ $t18_ok -eq 1 ] && ok "T18"
