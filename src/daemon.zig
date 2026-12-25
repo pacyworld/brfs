@@ -3831,6 +3831,14 @@ pub const Daemon = struct {
             // quarantined copy in conflicts.
             if (self.cs.lookup(path)) |rec| {
                 if (rec.state == .live) self.restoreQuarantined(path, res.job.quarantined);
+                switch (contentset.relate(res.job.ver, rec.ver)) {
+                    .same, .older, .conflict_stored_wins => {
+                        self.dropIncoming(path, res.job.ver);
+                        self.releaseWmHolds(path, rec.ver);
+                        return;
+                    },
+                    .newer, .conflict_incoming_wins => {},
+                }
             }
             self.retryCompletingFetch(path, res.job.ver, res.job.ack_peer, @errorName(err));
             return;
@@ -3986,8 +3994,39 @@ pub const Daemon = struct {
         self.supersedeFetch(m.path, m.ver);
         // Tombstone the subtree records too (same version — the sender's
         // per-file tombstones relate as same/older and no-op).
-        if (m.is_dir) self.tombstoneSubtree(m.path, m.ver);
+        if (m.is_dir) {
+            self.tombstoneSubtree(m.path, m.ver);
+            self.dropPendingUnder(m.path, m.ver);
+        }
         log(.info, "applied tombstone {s} v=({x},{d})", .{ m.path, m.ver.origin, m.ver.seq });
+    }
+
+    /// Drop pending fetches below a deleted directory whose version loses
+    /// to the tombstone, in any scheduler state, and release their holds.
+    fn dropPendingUnder(self: *Daemon, path: []const u8, ver: Version) void {
+        var victims: std.ArrayList([]u8) = .empty;
+        defer {
+            for (victims.items) |p| self.alloc.free(p);
+            victims.deinit(self.alloc);
+        }
+        var it = self.incoming.iterator();
+        while (it.next()) |e| {
+            const p = e.key_ptr.*;
+            if (!pathUnderPrefix(p, path)) continue;
+            switch (contentset.relate(e.value_ptr.ver, ver)) {
+                .same, .older, .conflict_stored_wins => {
+                    const owned = self.alloc.dupe(u8, p) catch continue;
+                    victims.append(self.alloc, owned) catch self.alloc.free(owned);
+                },
+                .newer, .conflict_incoming_wins => {},
+            }
+        }
+        for (victims.items) |p| {
+            self.abortIncoming(p);
+            self.releaseWmHolds(p, ver);
+            if (self.cs.lookup(p) == null)
+                self.cs.upsert(p, .{ .ver = ver, .is_dir = false, .state = .deleted }) catch {};
+        }
     }
 
     /// Echo-mark a path and (for dirs) every live descendant in the set.
@@ -7680,4 +7719,103 @@ test "REVIEW3 missing parent retries and parent without a record installs" {
     finishTestInstalls(b);
     try testing.expect(review3OnDisk(b, "d/f"));
     try testing.expect(b.d.cs.lookup("d/f").?.state == .live);
+}
+
+fn review4DirDelete(known_child: bool, file_tomb_first: bool) !void {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    try b.tmp.dir.makePath("tree/d");
+    b.d.upsertFromWire("d", .{ .origin = p.node_id, .seq = 1 }, true, 0o755, 0, 0, 0, [_]u8{0} ** 32);
+    if (known_child) try review3SeedOld(b, p, "d/f");
+    const data = "new-content";
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+    const v3 = contentset.Version{ .origin = p.node_id, .seq = 3 };
+    b.d.startFetch(p, "d/f", v3, data.len, sha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = v3, .offset = 0, .path = "d/f", .data = data });
+    if (file_tomb_first)
+        b.d.onTombstone(p, .{ .ver = .{ .origin = p.node_id, .seq = 4 }, .is_dir = false, .path = "d/f" });
+    b.d.onTombstone(p, .{ .ver = .{ .origin = p.node_id, .seq = 5 }, .is_dir = true, .path = "d" });
+    finishTestInstalls(b);
+    try testing.expect(!review3OnDisk(b, "d"));
+    if (b.d.incoming.getPtr("d/f")) |inc| {
+        std.debug.print("REVIEW4 still wanted: retries={d} retry_index_set={}\n", .{ inc.retries, inc.retry_index != none_u32 });
+        b.d.processRetries(inc.retry_at_ms);
+        if (b.d.incoming.getPtr("d/f")) |again| {
+            if (again.active) return error.DeletedFileRequestedAgain;
+        }
+        return error.DeletedFetchStillPending;
+    }
+}
+
+test "REVIEW4 known child, file then dir deleted" {
+    try review4DirDelete(true, true);
+}
+test "REVIEW4 known child, dir deleted" {
+    try review4DirDelete(true, false);
+}
+test "REVIEW4 new child, file then dir deleted" {
+    try review4DirDelete(false, true);
+}
+test "REVIEW4 new child, dir deleted" {
+    try review4DirDelete(false, false);
+}
+
+test "REVIEW4 dir tombstone drops child fetches in every state" {
+    var pki = try testpki.Dir.init(testing.allocator);
+    defer pki.deinit();
+    const a, const b = try linkedPair(&pki);
+    defer a.destroy();
+    defer b.destroy();
+    b.d.rdc_enabled = false;
+    const p = readyPeerOf(b);
+    const sender = p.node_id;
+    const sha = [_]u8{0x44} ** 32;
+    try b.tmp.dir.makePath("tree/d");
+    b.d.upsertFromWire("d", .{ .origin = sender, .seq = 1 }, true, 0o755, 0, 0, 0, [_]u8{0} ** 32);
+
+    // Active child.
+    b.d.startFetch(p, "d/a", .{ .origin = sender, .seq = 2 }, 64, sha, 0o644, 0, 0);
+    try testing.expect(b.d.incoming.getPtr("d/a").?.active);
+
+    // Retrying child.
+    b.d.startFetch(p, "d/r", .{ .origin = sender, .seq = 3 }, 64, sha, 0o644, 0, 0);
+    b.d.failFetch("d/r", sender, "test");
+    try testing.expect(b.d.incoming.getPtr("d/r").?.retry_index != none_u32);
+
+    // Completing child (worker result still pending).
+    const data = "new-content";
+    var csha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &csha, .{});
+    b.d.startFetch(p, "d/c", .{ .origin = sender, .seq = 4 }, data.len, csha, 0o644, 0, 0);
+    b.d.onFetchData(p, .{ .ver = .{ .origin = sender, .seq = 4 }, .offset = 0, .path = "d/c", .data = data });
+    try testing.expect(b.d.incoming.getPtr("d/c").?.completing);
+
+    // Queued child: fill the peer active capacity first.
+    var name_buf: [32]u8 = undefined;
+    for (0..max_active_fetches_per_peer) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "fill-{d}", .{i});
+        b.d.startFetch(p, name, .{ .origin = sender, .seq = @intCast(100 + i) }, 64, sha, 0o644, 0, 0);
+    }
+    b.d.startFetch(p, "d/q", .{ .origin = sender, .seq = 6 }, 64, sha, 0o644, 0, 0);
+    try testing.expect(!b.d.incoming.getPtr("d/q").?.active);
+    try testing.expect(b.d.incoming.getPtr("d/q").?.queue_node != none_u32);
+
+    try testing.expect(p.wm_holds.get("d/a") != null);
+    try testing.expect(p.wm_holds.get("d/r") != null);
+    try testing.expect(p.wm_holds.get("d/c") != null);
+    try testing.expect(p.wm_holds.get("d/q") != null);
+
+    b.d.onTombstone(p, .{ .ver = .{ .origin = sender, .seq = 10 }, .is_dir = true, .path = "d" });
+    for ([_][]const u8{ "d/a", "d/r", "d/c", "d/q" }) |path| {
+        try testing.expect(b.d.incoming.get(path) == null);
+        try testing.expect(p.wm_holds.get(path) == null);
+    }
+    finishTestInstalls(b);
+    try testing.expect(b.d.incoming.get("d/c") == null);
 }
